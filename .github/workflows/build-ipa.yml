@@ -11,23 +11,15 @@ permissions:
   contents: write
 
 jobs:
-  test-core:
-    name: Test DalvikCore (SwiftPM)
-    runs-on: macos-15
+  build-ipa:
+    name: Test DalvikCore & Build Unsigned iOS IPA
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Run DalvikCore unit tests
         run: swift test --verbose
-
-  build-ipa:
-    name: Build Unsigned iOS IPA
-    needs: test-core
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
 
       - name: Install XcodeGen
         run: brew install xcodegen
