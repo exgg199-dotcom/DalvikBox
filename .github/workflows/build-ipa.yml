@@ -42,4 +42,3 @@ jobs:
         with:
           files: |
             build/DalvikBox.ipa
-            Samples/HelloDalvik.apk

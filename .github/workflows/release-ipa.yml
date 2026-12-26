@@ -1,0 +1,48 @@
+name: Publish IPA Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+      run_id:
+        description: 'Workflow run ID containing DalvikBox-iOS-IPA artifact'
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish-release:
+    name: Publish DalvikBox.ipa Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download DalvikBox.ipa from CI artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n DalvikBox-iOS-IPA -D dist
+          ls -lh dist/DalvikBox.ipa
+
+      - name: Publish GitHub Release with DalvikBox.ipa only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat <<'EOF' > notes.md
+          iPhone (iOS 17+) için %100 sıfırdan saf Swift ile yazılmış, MIT lisanslı açık kaynak APK çalıştırıcı ve Dalvik VM.
+
+          ### Kurulum
+          1. Aşağıdaki **DalvikBox.ipa** dosyasını indirin.
+          2. **AltStore**, **SideStore**, **Sideloadly** veya **TrollStore** ile iPhone'unuza yükleyin.
+          3. Uygulamayı açarak dahili demo APK'yı hemen çalıştırabilir veya Dosyalar uygulamasından kendi `.apk` dosyanızı açabilirsiniz.
+          EOF
+
+          gh release create "${{ inputs.tag }}" dist/DalvikBox.ipa \
+            -R "${{ github.repository }}" \
+            --target main \
+            --title "DalvikBox ${{ inputs.tag }}" \
+            --notes-file notes.md
