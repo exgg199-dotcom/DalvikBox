@@ -3,7 +3,7 @@ import Foundation
 import Darwin
 #endif
 
-/// Snapshot describing the current SideStore / AltJIT / StikDebug JIT state on iOS.
+/// Snapshot describing the current StikDebug JIT state on iOS.
 public struct JITStatus: Sendable, Equatable {
     public let isDebuggerAttached: Bool
     public let isMapJITSupported: Bool
@@ -16,14 +16,14 @@ public struct JITStatus: Sendable, Equatable {
 
     public var modeLabel: String {
         if isActive {
-            return "ARM64 JIT Aktif (SideStore)"
+            return "ARM64 JIT Aktif (StikDebug)"
         }
         return "Yorumlayıcı Modu (JIT Pasif)"
     }
 }
 
-/// Clean-room iOS SideStore / StikDebug / AltJIT detector and ARM64 `MAP_JIT` code emitter.
-/// Uses only public Darwin system calls (`csops`, `mmap`, `pthread_jit_write_protect_np`, `sys_icache_invalidate`)
+/// Clean-room iOS StikDebug JIT detector and ARM64 `MAP_JIT` code emitter.
+/// Uses only public Darwin system calls (`csops`, `sysctl`, `mmap`, `pthread_jit_write_protect_np`, `sys_icache_invalidate`)
 /// with zero third-party code.
 public final class ARM64JITEngine: @unchecked Sendable {
     public private(set) var compiledMethodCount: Int = 0
@@ -46,29 +46,44 @@ public final class ARM64JITEngine: @unchecked Sendable {
         #endif
     }
 
-    /// Probes `CS_DEBUGGED` via `csops` and runs a real `MAP_JIT` AArch64 self-test (`f(x) = x + 42`).
+    /// Builds the canonical StikDebug URL (`stikdebug://enable-jit?bundle-id=<id>&pid=<pid>`)
+    /// so StikDebug attaches directly to the running DalvikBox process and returns to the app.
+    public static func stikDebugEnableURL(bundleIdentifier: String, pid: Int32) -> URL? {
+        var components = URLComponents()
+        components.scheme = "stikdebug"
+        components.host = "enable-jit"
+        components.queryItems = [
+            URLQueryItem(name: "bundle-id", value: bundleIdentifier),
+            URLQueryItem(name: "pid", value: String(pid))
+        ]
+        return components.url
+    }
+
+    /// Probes `CS_DEBUGGED` / `P_TRACED` and runs a real `MAP_JIT` AArch64 self-test (`f(x) = x + 42`).
     public static func probeStatus() -> JITStatus {
         #if canImport(Darwin)
         let csDebugged = queryCSDebugged()
+        let traced = queryIsTraced()
+        let debuggerActive = csDebugged || traced
         #if arch(arm64)
-        let (mapOK, selfTestOK, reason) = runARM64SelfTest()
+        let (mapOK, selfTestOK, reason) = runARM64SelfTest(debuggerActive: debuggerActive)
         if mapOK && selfTestOK {
             return JITStatus(
-                isDebuggerAttached: csDebugged,
+                isDebuggerAttached: debuggerActive,
                 isMapJITSupported: true,
                 selfTestPassed: true,
-                detail: "CS_DEBUGGED=\(csDebugged ? "1" : "0") · MAP_JIT RWX & ARM64 icache doğrulandı"
+                detail: "StikDebug aktif (CS_DEBUGGED=\(csDebugged ? "1" : "0"), P_TRACED=\(traced ? "1" : "0")) · MAP_JIT RWX doğrulandı"
             )
         }
         return JITStatus(
-            isDebuggerAttached: csDebugged,
+            isDebuggerAttached: debuggerActive,
             isMapJITSupported: mapOK,
             selfTestPassed: false,
             detail: reason
         )
         #else
         return JITStatus(
-            isDebuggerAttached: csDebugged,
+            isDebuggerAttached: debuggerActive,
             isMapJITSupported: false,
             selfTestPassed: false,
             detail: "ARM64 dışı mimari (yalnızca yorumlayıcı modu)"
@@ -124,6 +139,14 @@ public final class ARM64JITEngine: @unchecked Sendable {
         let rc = csops(getpid(), csOpsStatus, &flags, MemoryLayout<UInt32>.size)
         return rc == 0 && (flags & csDebuggedFlag) != 0
     }
+
+    private static func queryIsTraced() -> Bool {
+        var info = kinfo_proc()
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        var size = MemoryLayout<kinfo_proc>.stride
+        let rc = sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0)
+        return rc == 0 && (info.kp_proc.p_flag & P_TRACED) != 0
+    }
     #endif
 
     #if canImport(Darwin) && arch(arm64)
@@ -172,19 +195,17 @@ public final class ARM64JITEngine: @unchecked Sendable {
         return (validMem, allocSize)
     }
 
-    private static func runARM64SelfTest() -> (Bool, Bool, String) {
-        // Requires CS_DEBUGGED on iOS before executing MAP_JIT pages to avoid SIGBUS/EXC_BAD_ACCESS.
-        let debugged = queryCSDebugged()
+    private static func runARM64SelfTest(debuggerActive: Bool) -> (Bool, Bool, String) {
         #if os(iOS)
-        guard debugged else {
-            return (false, false, "SideStore'da DalvikBox üzerine basılı tutup 'Enable JIT' seçin (CS_DEBUGGED=0)")
+        guard debuggerActive else {
+            return (false, false, "StikDebug ile JIT etkinleştirin (loopback VPN açık olmalı · PID \(getpid()))")
         }
         #endif
 
         // AArch64: ADD W0, W0, #42 (0x1100A800) ; RET (0xD65F03C0)
         let machineCode: [UInt32] = [0x1100_A800, 0xD65F_03C0]
         guard let (mem, size) = allocateJITPage(words: machineCode) else {
-            return (false, false, "MAP_JIT bellek sayfası ayrılamadı (SideStore JIT etkin değil)")
+            return (false, false, "MAP_JIT bellek sayfası ayrılamadı (StikDebug JIT henüz hazır değil)")
         }
         defer { munmap(mem, size) }
 

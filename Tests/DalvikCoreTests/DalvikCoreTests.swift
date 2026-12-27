@@ -83,6 +83,9 @@ final class DalvikCoreTests: XCTestCase {
         XCTAssertFalse(status.modeLabel.isEmpty)
         XCTAssertFalse(status.detail.isEmpty)
 
+        let stikURL = try XCTUnwrap(ARM64JITEngine.stikDebugEnableURL(bundleIdentifier: "com.dalvikbox.app", pid: 4242))
+        XCTAssertEqual(stikURL.absoluteString, "stikdebug://enable-jit?bundle-id=com.dalvikbox.app&pid=4242")
+
         let apkData = SampleAPKBuilder.buildDemoAPK()
         let pkg = try APKPackage.load(data: apkData, fileName: "HelloDalvik.apk")
         let runtime = APKRuntime(package: pkg)

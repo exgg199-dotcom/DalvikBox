@@ -39,24 +39,49 @@ final class APKWorkspaceModel: ObservableObject {
         loadBuiltInDemo()
     }
 
+    var currentBundleIdentifier: String {
+        Bundle.main.bundleIdentifier ?? "com.dalvikbox.app"
+    }
+
+    var currentPID: Int32 {
+        getpid()
+    }
+
+    var isStikDebugInstalled: Bool {
+        guard let probe = URL(string: "stikdebug://") else { return false }
+        return UIApplication.shared.canOpenURL(probe)
+    }
+
     func refreshJITStatus() {
         let previousActive = jitStatus.isActive
         let updated = ARM64JITEngine.probeStatus()
         jitStatus = updated
         if updated.isActive && !previousActive {
-            presentToast("SideStore ARM64 JIT aktif edildi!")
+            presentToast("StikDebug ARM64 JIT aktif edildi!")
         }
     }
 
-    func openSideStoreForJIT() {
-        let candidates = ["sidestore://", "stikdebug://", "altstore://"]
-        for raw in candidates {
-            if let url = URL(string: raw), UIApplication.shared.canOpenURL(url) {
-                UIApplication.shared.open(url)
-                return
-            }
+    func enableJITWithStikDebug() {
+        guard let enableURL = ARM64JITEngine.stikDebugEnableURL(
+            bundleIdentifier: currentBundleIdentifier,
+            pid: currentPID
+        ) else {
+            errorMessage = "StikDebug bağlantı URL'si oluşturulamadı."
+            return
         }
-        errorMessage = "SideStore doğrudan açılamadı. SideStore uygulamasını açın -> My Apps -> DalvikBox üzerine basılı tutup 'Enable JIT' seçin, ardından DalvikBox'a dönün."
+
+        if UIApplication.shared.canOpenURL(enableURL) {
+            UIApplication.shared.open(enableURL) { [weak self] success in
+                if !success {
+                    Task { @MainActor [weak self] in
+                        self?.errorMessage = "StikDebug açılamadı. Loopback VPN'in açık olduğundan ve StikDebug uygulamasının yüklü olduğundan emin olun."
+                    }
+                }
+            }
+            return
+        }
+
+        errorMessage = "StikDebug bulunamadı. StikDebug uygulamasını kurup loopback VPN'i açtıktan sonra tekrar deneyin veya StikDebug içinden '\(currentBundleIdentifier)' (PID \(currentPID)) için JIT etkinleştirin."
     }
 
     func copyAllLogs() {

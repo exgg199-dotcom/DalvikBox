@@ -104,7 +104,7 @@ struct LibraryView: View {
                     }
                 }
 
-                Section("SideStore JIT Durumu") {
+                Section("StikDebug JIT Durumu") {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Label(
@@ -127,15 +127,19 @@ struct LibraryView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
+                        Text("Bundle ID: \(workspace.currentBundleIdentifier) · PID: \(workspace.currentPID)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+
                         if !workspace.jitStatus.isActive {
                             Button {
-                                workspace.openSideStoreForJIT()
+                                workspace.enableJITWithStikDebug()
                             } label: {
-                                Label("SideStore'da JIT Etkinleştir", systemImage: "bolt.badge.a.fill")
+                                Label("StikDebug ile JIT Etkinleştir", systemImage: "bolt.badge.a.fill")
                                     .font(.subheadline.weight(.medium))
                                     .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.borderedProminent)
                         }
                     }
                     .padding(.vertical, 4)
@@ -149,9 +153,9 @@ struct LibraryView: View {
 
                 Section("Hakkında") {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("DalvikBox v1.0.2 (Açık Kaynak — MIT)")
+                        Text("DalvikBox v1.0.3 (Açık Kaynak — MIT)")
                             .font(.subheadline.bold())
-                        Text("Sıfırdan saf Swift ile yazılmış APK çalıştırıcı ve inceleyici. SideStore/StikDebug üzerinden JIT etkinleştirildiğinde ARM64 MAP_JIT motorunu, kapalıyken saf Swift yorumlayıcısını kullanır.")
+                        Text("Sıfırdan saf Swift ile yazılmış APK çalıştırıcı ve inceleyici. StikDebug üzerinden JIT etkinleştirildiğinde ARM64 MAP_JIT motorunu, kapalıyken saf Swift yorumlayıcısını kullanır.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

@@ -91,7 +91,7 @@ public final class APKRuntime: @unchecked Sendable {
         self.vm = DalvikVM(dexFiles: package.dexFiles, hostBridge: self.bridge, jitEngine: engine)
         if probedJIT.isActive {
             self.vm.maxInstructionsPerInvocation = 2_000_000
-            self.bridge.log(level: .info, tag: "JIT", message: "SideStore ARM64 JIT etkin (\(probedJIT.detail))")
+            self.bridge.log(level: .info, tag: "JIT", message: "StikDebug ARM64 JIT etkin (\(probedJIT.detail))")
         } else {
             self.bridge.log(level: .info, tag: "JIT", message: "Yorumlayıcı modu: \(probedJIT.detail)")
         }
