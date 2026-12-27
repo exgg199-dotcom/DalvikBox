@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import DalvikCore
 
@@ -27,12 +28,58 @@ final class APKWorkspaceModel: ObservableObject {
     @Published var showLogcat: Bool = false
     @Published var isLoading: Bool = false
     @Published var loadingStatus: String = ""
+    @Published var jitStatus: JITStatus = ARM64JITEngine.probeStatus()
+    @Published var logsCopiedRecently: Bool = false
 
     private var toastTask: Task<Void, Never>?
+    private var copiedResetTask: Task<Void, Never>?
     private var activeImportTask: Task<Void, Never>?
 
     init() {
         loadBuiltInDemo()
+    }
+
+    func refreshJITStatus() {
+        let previousActive = jitStatus.isActive
+        let updated = ARM64JITEngine.probeStatus()
+        jitStatus = updated
+        if updated.isActive && !previousActive {
+            presentToast("SideStore ARM64 JIT aktif edildi!")
+        }
+    }
+
+    func openSideStoreForJIT() {
+        let candidates = ["sidestore://", "stikdebug://", "altstore://"]
+        for raw in candidates {
+            if let url = URL(string: raw), UIApplication.shared.canOpenURL(url) {
+                UIApplication.shared.open(url)
+                return
+            }
+        }
+        errorMessage = "SideStore doğrudan açılamadı. SideStore uygulamasını açın -> My Apps -> DalvikBox üzerine basılı tutup 'Enable JIT' seçin, ardından DalvikBox'a dönün."
+    }
+
+    func copyAllLogs() {
+        guard let runtime = activeRuntime else { return }
+        UIPasteboard.general.string = runtime.formattedDiagnosticReport()
+        logsCopiedRecently = true
+        presentToast("Loglar panoya kopyalandı")
+        copiedResetTask?.cancel()
+        copiedResetTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            self?.logsCopiedRecently = false
+        }
+    }
+
+    func copyLogLine(_ entry: LogEntry) {
+        UIPasteboard.general.string = "[\(entry.level.rawValue)/\(entry.tag)] \(entry.message)"
+        presentToast("Log satırı kopyalandı")
+    }
+
+    func clearLogs() {
+        activeRuntime?.bridge.logs.removeAll()
+        renderTick &+= 1
     }
 
     func loadBuiltInDemo() {
@@ -70,7 +117,6 @@ final class APKWorkspaceModel: ObservableObject {
                         }
                     }
 
-                    // Stream-copy into app sandbox temp storage so memory-mapped reads stay valid after security scope ends.
                     let stagingDir = FileManager.default.temporaryDirectory.appendingPathComponent("DalvikBoxAPKs", isDirectory: true)
                     try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
                     let stagedURL = stagingDir.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
@@ -89,7 +135,6 @@ final class APKWorkspaceModel: ObservableObject {
                         }
                     }
                     if let err = copyError ?? nsError {
-                        // Direct read fallback if coordinator fails on local inbox URL
                         let raw = try Data(contentsOf: url)
                         try raw.write(to: stagedURL, options: .atomic)
                         _ = err
@@ -119,6 +164,7 @@ final class APKWorkspaceModel: ObservableObject {
     func launch(package: APKPackage) {
         errorMessage = nil
         activePackage = package
+        refreshJITStatus()
         isLoading = true
         loadingStatus = "Activity başlatılıyor..."
 

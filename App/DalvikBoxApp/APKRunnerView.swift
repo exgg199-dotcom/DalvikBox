@@ -116,11 +116,20 @@ struct APKRunnerView: View {
     }
 
     private func statusHeader(runtime: APKRuntime) -> some View {
-        HStack {
+        HStack(spacing: 8) {
             Label(runtime.package.manifest.packageName, systemImage: "cpu")
                 .font(.caption.monospaced())
                 .lineLimit(1)
             Spacer()
+            Text(runtime.jitStatus.isActive ? "JIT" : "INT")
+                .font(.caption2.monospaced().bold())
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    (runtime.jitStatus.isActive ? Color.green : Color.orange).opacity(0.18),
+                    in: Capsule()
+                )
+                .foregroundStyle(runtime.jitStatus.isActive ? .green : .orange)
             Text("\(runtime.vm.executedInstructionCount) komut")
                 .font(.caption2.monospaced())
                 .padding(.horizontal, 8)
@@ -146,15 +155,41 @@ struct APKRunnerView: View {
 
     private func logcatDrawer(runtime: APKRuntime) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Text("Logcat (\(runtime.bridge.logs.count))")
                     .font(.caption.bold())
-                Spacer()
                 if !runtime.bridge.unimplementedCalls.isEmpty {
                     Text("\(runtime.bridge.unimplementedCalls.count) eksik API")
                         .font(.caption2)
                         .foregroundStyle(.orange)
                 }
+                Spacer()
+
+                Button {
+                    workspace.copyAllLogs()
+                } label: {
+                    Label(
+                        workspace.logsCopiedRecently ? "Kopyalandı" : "Kopyala",
+                        systemImage: workspace.logsCopiedRecently ? "checkmark" : "doc.on.doc"
+                    )
+                    .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(workspace.logsCopiedRecently ? .green : .accentColor)
+
+                ShareLink(item: runtime.formattedDiagnosticReport()) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+
+                Button(role: .destructive) {
+                    workspace.clearLogs()
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -173,6 +208,11 @@ struct APKRunnerView: View {
                             Text(entry.message)
                                 .font(.caption2.monospaced())
                                 .textSelection(.enabled)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            workspace.copyLogLine(entry)
                         }
                     }
                 }

@@ -137,6 +137,7 @@ public protocol DalvikHostBridge: AnyObject {
 public final class DalvikVM {
     public let dexFiles: [DEXFile]
     public weak var hostBridge: DalvikHostBridge?
+    public var jitEngine: ARM64JITEngine?
     public var maxInstructionsPerInvocation: Int = 250_000
     public private(set) var executedInstructionCount: Int = 0
 
@@ -144,9 +145,10 @@ public final class DalvikVM {
     private var initializedClasses: Set<String> = []
     private var classLookup: [String: (DEXFile, DEXClassDef)] = [:]
 
-    public init(dexFiles: [DEXFile], hostBridge: DalvikHostBridge? = nil) {
+    public init(dexFiles: [DEXFile], hostBridge: DalvikHostBridge? = nil, jitEngine: ARM64JITEngine? = nil) {
         self.dexFiles = dexFiles
         self.hostBridge = hostBridge
+        self.jitEngine = jitEngine
         for dex in dexFiles {
             for cls in dex.classes {
                 classLookup[cls.className] = (dex, cls)
@@ -250,6 +252,18 @@ public final class DalvikVM {
             return .void
         }
         try ensureClassInitialized(method.method.className)
+
+        if let jit = jitEngine,
+           method.method.proto.returnType == "I",
+           let jitResult = jit.tryExecuteCompiled(
+               methodKey: method.id,
+               code: code,
+               arguments: arguments,
+               isStatic: method.isStatic
+           ) {
+            executedInstructionCount += code.instructions.count
+            return jitResult
+        }
 
         var regs = Array(repeating: DalvikValue.int(0), count: max(code.registersSize, 1))
         let argStart = max(0, code.registersSize - code.insSize)

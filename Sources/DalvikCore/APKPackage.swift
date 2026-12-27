@@ -78,16 +78,53 @@ public final class APKRuntime: @unchecked Sendable {
     public let package: APKPackage
     public let vm: DalvikVM
     public let bridge: AndroidRuntimeBridge
+    public let jitStatus: JITStatus
     public private(set) var activityObject: DalvikObject?
 
     public init(package: APKPackage) {
         self.package = package
         self.bridge = AndroidRuntimeBridge()
         self.bridge.activityTitle = package.manifest.applicationLabel
-        self.vm = DalvikVM(dexFiles: package.dexFiles, hostBridge: self.bridge)
+        let probedJIT = ARM64JITEngine.probeStatus()
+        self.jitStatus = probedJIT
+        let engine: ARM64JITEngine? = probedJIT.isActive ? ARM64JITEngine() : nil
+        self.vm = DalvikVM(dexFiles: package.dexFiles, hostBridge: self.bridge, jitEngine: engine)
+        if probedJIT.isActive {
+            self.vm.maxInstructionsPerInvocation = 2_000_000
+            self.bridge.log(level: .info, tag: "JIT", message: "SideStore ARM64 JIT etkin (\(probedJIT.detail))")
+        } else {
+            self.bridge.log(level: .info, tag: "JIT", message: "Yorumlayıcı modu: \(probedJIT.detail)")
+        }
         self.bridge.onLayoutResRequested = { [weak self] _ in
             self?.inflatePrimaryLayoutFallback()
         }
+    }
+
+    /// Formats a complete copy/share-ready Logcat and runtime diagnostic report.
+    public func formattedDiagnosticReport() -> String {
+        let formatter = ISO8601DateFormatter()
+        var lines: [String] = [
+            "=== DalvikBox Diagnostic & Logcat Report ===",
+            "APK: \(package.fileName) (\(package.fileSize) bytes)",
+            "Package: \(package.manifest.packageName) v\(package.manifest.versionName) (\(package.manifest.versionCode))",
+            "Launcher: \(package.manifest.launcherActivity ?? "none")",
+            "DEX: \(package.dexFiles.count) file(s), \(package.totalClassCount) classes",
+            "Native .so libs: \(package.nativeLibraries.count)",
+            "JIT Mode: \(jitStatus.modeLabel) (\(jitStatus.detail))",
+            "Executed instructions: \(vm.executedInstructionCount)",
+            "JIT compiled methods: \(vm.jitEngine?.compiledMethodCount ?? 0) (invocations: \(vm.jitEngine?.jitInvocationCount ?? 0))"
+        ]
+        if !bridge.unimplementedCalls.isEmpty {
+            lines.append("Unimplemented APIs (\(bridge.unimplementedCalls.count)):")
+            for api in bridge.unimplementedCalls.sorted() {
+                lines.append("  - \(api)")
+            }
+        }
+        lines.append("--- Logcat (\(bridge.logs.count) entries) ---")
+        for entry in bridge.logs {
+            lines.append("\(formatter.string(from: entry.timestamp)) \(entry.level.rawValue)/\(entry.tag): \(entry.message)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// Launches the APK's launcher `Activity` by instantiating it and invoking `<init>()` and `onCreate(Bundle)`.

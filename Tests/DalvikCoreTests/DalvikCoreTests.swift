@@ -77,4 +77,21 @@ final class DalvikCoreTests: XCTestCase {
         XCTAssertTrue(disasm.contains("invoke-super"))
         XCTAssertTrue(disasm.contains("return-void"))
     }
+
+    func testJITProbeAndDiagnosticReport() throws {
+        let status = ARM64JITEngine.probeStatus()
+        XCTAssertFalse(status.modeLabel.isEmpty)
+        XCTAssertFalse(status.detail.isEmpty)
+
+        let apkData = SampleAPKBuilder.buildDemoAPK()
+        let pkg = try APKPackage.load(data: apkData, fileName: "HelloDalvik.apk")
+        let runtime = APKRuntime(package: pkg)
+        try runtime.launchLauncherActivity()
+
+        let report = runtime.formattedDiagnosticReport()
+        XCTAssertTrue(report.contains("=== DalvikBox Diagnostic & Logcat Report ==="))
+        XCTAssertTrue(report.contains("Package: com.dalvikbox.demo"))
+        XCTAssertTrue(report.contains("JIT Mode:"))
+        XCTAssertTrue(report.contains("Logcat"))
+    }
 }

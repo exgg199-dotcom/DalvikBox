@@ -104,6 +104,43 @@ struct LibraryView: View {
                     }
                 }
 
+                Section("SideStore JIT Durumu") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label(
+                                workspace.jitStatus.modeLabel,
+                                systemImage: workspace.jitStatus.isActive ? "bolt.fill" : "tortoise.fill"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(workspace.jitStatus.isActive ? .green : .orange)
+                            Spacer()
+                            Button {
+                                workspace.refreshJITStatus()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        Text(workspace.jitStatus.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        if !workspace.jitStatus.isActive {
+                            Button {
+                                workspace.openSideStoreForJIT()
+                            } label: {
+                                Label("SideStore'da JIT Etkinleştir", systemImage: "bolt.badge.a.fill")
+                                    .font(.subheadline.weight(.medium))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
                 Section("Yüklü APK Paketleri") {
                     ForEach(workspace.library) { item in
                         APKLibraryRow(item: item, workspace: workspace)
@@ -112,9 +149,9 @@ struct LibraryView: View {
 
                 Section("Hakkında") {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("DalvikBox (Açık Kaynak — MIT)")
+                        Text("DalvikBox v1.0.2 (Açık Kaynak — MIT)")
                             .font(.subheadline.bold())
-                        Text("Sıfırdan saf Swift ile yazılmış JIT gerektirmeyen Dalvik bytecode yorumlayıcısı ve APK inceleyici. Saf Dalvik/Java tabanlı temel Android uygulamalarını çalıştırır; yerel ARM/Linux (.so) kütüphaneleri desteklenmez.")
+                        Text("Sıfırdan saf Swift ile yazılmış APK çalıştırıcı ve inceleyici. SideStore/StikDebug üzerinden JIT etkinleştirildiğinde ARM64 MAP_JIT motorunu, kapalıyken saf Swift yorumlayıcısını kullanır.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
