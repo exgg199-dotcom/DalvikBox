@@ -212,6 +212,60 @@ final class DalvikCoreTests: XCTestCase {
         XCTAssertEqual(runtime.emulator.call(address: guardAcqFn, arguments: [guardVar]), 1)
         _ = runtime.emulator.call(address: guardRelFn, arguments: [guardVar])
         XCTAssertEqual(runtime.emulator.call(address: guardAcqFn, arguments: [guardVar]), 0)
+
+        // Verify syscall(178 /* SYS_gettid */) -> 1000
+        let syscallFn = runtime.resolveBionicHLESymbol("syscall", trackMissing: &missing)
+        XCTAssertEqual(runtime.emulator.call(address: syscallFn, arguments: [178]), 1000)
+
+        // Verify JNIEnv->GetJavaVM (slot 219, offset 1752) writes javaVMPtr into outVM
+        let envTable = runtime.memory.readUInt64(at: runtime.jniEnvPtr)
+        let getJavaVMFn = runtime.memory.readUInt64(at: envTable + 219 * 8)
+        let outVMAddr = runtime.memory.allocateHeap(size: 16)
+        let jniStatus = runtime.emulator.call(address: getJavaVMFn, arguments: [runtime.jniEnvPtr, outVMAddr])
+        XCTAssertEqual(jniStatus, 0)
+        XCTAssertEqual(runtime.memory.readUInt64(at: outVMAddr), runtime.javaVMPtr)
+    }
+
+    func testARM64UnitySIMDAndFloatSequence() {
+        let emu = ARM64Emulator()
+        let base: UInt64 = 0x2000_4000
+
+        // 1. Test 0x3CA86923 (STR Q3, [X9, X8]) and 0x6E180400 (MOV V0.D[1], V0.D[0])
+        // FMOV D0, X0 (0x9E670000); MOV V0.D[1], V0.D[0] (0x6E180400);
+        // MOV V3.16B, V0.16B -> ORR V3.16B, V0.16B, V0.16B (0x4EA01C03);
+        // MOV X9, X1 (0xAA0103E9); MOV X8, X2 (0xAA0203E8);
+        // STR Q3, [X9, X8] (0x3CA86923); RET (0xD65F03C0)
+        emu.memory.writeUInt32(at: base + 0, value: 0x9E67_0000)
+        emu.memory.writeUInt32(at: base + 4, value: 0x6E18_0400)
+        emu.memory.writeUInt32(at: base + 8, value: 0x4EA0_1C03)
+        emu.memory.writeUInt32(at: base + 12, value: 0xAA01_03E9)
+        emu.memory.writeUInt32(at: base + 16, value: 0xAA02_03E8)
+        emu.memory.writeUInt32(at: base + 20, value: 0x3CA8_6923)
+        emu.memory.writeUInt32(at: base + 24, value: 0xD65F_03C0)
+
+        let buf = emu.memory.allocateHeap(size: 64, alignment: 16)
+        _ = emu.call(address: base, arguments: [0x1122_3344_5566_7788, buf, 16])
+        XCTAssertEqual(emu.memory.readUInt64(at: buf + 16), 0x1122_3344_5566_7788)
+        XCTAssertEqual(emu.memory.readUInt64(at: buf + 24), 0x1122_3344_5566_7788)
+
+        // 2. Test SCVTF D0, D0 (0x5E61D800), SCVTF D1, D1 (0x5E61D821),
+        //    FMADD D8, D1, D9, D0 (0x1F490028), FMOV D0, D8 (0x1E604100),
+        //    FNEG D0, D0 (0x1E614000), FMOV X0, D0 (0x9E660000), RET
+        // Inputs: X0 = 10 (int64), X1 = 5 (int64), X2 = 3.0.bitPattern -> -(10.0 + 5.0 * 3.0) = -25.0
+        let fpBase: UInt64 = 0x2000_5000
+        emu.memory.writeUInt32(at: fpBase + 0, value: 0x9E67_0000)  // fmov d0, x0
+        emu.memory.writeUInt32(at: fpBase + 4, value: 0x9E67_0021)  // fmov d1, x1
+        emu.memory.writeUInt32(at: fpBase + 8, value: 0x9E67_0049)  // fmov d9, x2
+        emu.memory.writeUInt32(at: fpBase + 12, value: 0x5E61_D800) // scvtf d0, d0
+        emu.memory.writeUInt32(at: fpBase + 16, value: 0x5E61_D821) // scvtf d1, d1
+        emu.memory.writeUInt32(at: fpBase + 20, value: 0x1F49_0028) // fmadd d8, d1, d9, d0
+        emu.memory.writeUInt32(at: fpBase + 24, value: 0x1E60_4100) // fmov d0, d8
+        emu.memory.writeUInt32(at: fpBase + 28, value: 0x1E61_4000) // fneg d0, d0
+        emu.memory.writeUInt32(at: fpBase + 32, value: 0x9E66_0000) // fmov x0, d0
+        emu.memory.writeUInt32(at: fpBase + 36, value: 0xD65F_03C0) // ret
+
+        let rawBits = emu.call(address: fpBase, arguments: [10, 5, (3.0 as Double).bitPattern])
+        XCTAssertEqual(Double(bitPattern: rawBits), -25.0, accuracy: 1e-9)
     }
 
     private func buildMinimalAArch64ELF() -> Data {

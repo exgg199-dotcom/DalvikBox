@@ -907,6 +907,31 @@ public final class ARM64Emulator {
             return true
         }
 
+        // LDR / STR SIMD/FP (register offset, e.g. STR Q3, [X9, X8] = 0x3CA86923)
+        if (insn & 0x3F20_0C00) == 0x3C20_0800 {
+            let sizeBits = Int((insn >> 30) & 0x3)
+            let opc = (insn >> 22) & 0x3
+            let isLoad = (opc & 1) != 0
+            let is128 = (sizeBits == 0) && ((opc & 2) != 0)
+            let byteSize = is128 ? 16 : (1 << sizeBits)
+            let scaleShift = is128 ? 4 : sizeBits
+            let rm = Int((insn >> 16) & 0x1F)
+            let option = (insn >> 13) & 0x7
+            let scaled = (insn & 0x0000_1000) != 0
+            let rn = Int((insn >> 5) & 0x1F)
+            let rt = Int(insn & 0x1F)
+            let base = readReg(rn, is64: true, spFor31: true)
+            let idx = extendReg(readReg(rm, is64: true), option: option, shift: scaled ? scaleShift : 0, is64: true)
+            let addr = base &+ idx
+            if isLoad {
+                v[rt] = readVec(at: addr, size: byteSize)
+            } else {
+                writeVec(v[rt], at: addr, size: byteSize)
+            }
+            pc &+= 4
+            return true
+        }
+
         // LDR / STR SIMD/FP (unsigned scaled offset & unscaled)
         if (insn & 0x3F00_0000) == 0x3D00_0000 || (insn & 0x3F20_0000) == 0x3C00_0000 {
             let sizeBits = Int((insn >> 30) & 0x3)
@@ -1091,6 +1116,138 @@ public final class ARM64Emulator {
                 pc &+= 4
                 return true
             }
+            if op == 1 { // INS Vd.Ts[dstIdx], Vn.Ts[srcIdx] (e.g. MOV V0.D[1], V0.D[0])
+                let srcIdx = imm4 >> laneBits
+                let laneVal = simdGetLane(v[rn], laneBits: laneBits, index: srcIdx)
+                var dst = v[rd]
+                simdSetLane(&dst, laneBits: laneBits, index: laneIdx, value: laneVal)
+                v[rd] = dst
+                pc &+= 4
+                return true
+            }
+        }
+
+        // Scalar SIMD 2-reg misc: SCVTF / UCVTF (e.g. SCVTF D0, D0 = 0x5E61D800)
+        if (insn & 0xDFBF_FC00) == 0x5E21_D800 {
+            let isUnsigned = (insn & 0x2000_0000) != 0
+            let isD = (insn & 0x0040_0000) != 0
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            if isD {
+                let raw = v[rn].0
+                let dbl = isUnsigned ? Double(raw) : Double(Int64(bitPattern: raw))
+                v[rd] = (dbl.bitPattern, 0)
+            } else {
+                let raw = UInt32(truncatingIfNeeded: v[rn].0)
+                let flt = isUnsigned ? Float(raw) : Float(Int32(bitPattern: raw))
+                v[rd] = (UInt64(flt.bitPattern), 0)
+            }
+            pc &+= 4
+            return true
+        }
+
+        // Scalar Floating-Point 1-source: FMOV / FABS / FNEG / FSQRT / FCVT / FRINT*
+        if (insn & 0xFF20_7C00) == 0x1E20_4000 {
+            let ftype = (insn >> 22) & 0x3 // 0=S, 1=D
+            let opcode = (insn >> 15) & 0x3F
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            let isD = (ftype == 1)
+            let a = isD ? Double(bitPattern: v[rn].0) : Double(Float(bitPattern: UInt32(truncatingIfNeeded: v[rn].0)))
+            switch opcode {
+            case 0: // FMOV
+                v[rd] = (isD ? v[rn].0 : (v[rn].0 & 0xFFFF_FFFF), 0)
+                pc &+= 4
+                return true
+            case 1: // FABS
+                let r = abs(a)
+                v[rd] = (isD ? r.bitPattern : UInt64(Float(r).bitPattern), 0)
+                pc &+= 4
+                return true
+            case 2: // FNEG
+                let r = -a
+                v[rd] = (isD ? r.bitPattern : UInt64(Float(r).bitPattern), 0)
+                pc &+= 4
+                return true
+            case 3: // FSQRT
+                let r = a.squareRoot()
+                v[rd] = (isD ? r.bitPattern : UInt64(Float(r).bitPattern), 0)
+                pc &+= 4
+                return true
+            case 4: // FCVT Sd, Dn
+                v[rd] = (UInt64(Float(a).bitPattern), 0)
+                pc &+= 4
+                return true
+            case 5: // FCVT Dd, Sn
+                v[rd] = (a.bitPattern, 0)
+                pc &+= 4
+                return true
+            case 8: // FRINTN
+                let r = a.rounded(.toNearestOrEven)
+                v[rd] = (isD ? r.bitPattern : UInt64(Float(r).bitPattern), 0)
+                pc &+= 4
+                return true
+            case 9: // FRINTP
+                let r = a.rounded(.up)
+                v[rd] = (isD ? r.bitPattern : UInt64(Float(r).bitPattern), 0)
+                pc &+= 4
+                return true
+            case 10: // FRINTM
+                let r = a.rounded(.down)
+                v[rd] = (isD ? r.bitPattern : UInt64(Float(r).bitPattern), 0)
+                pc &+= 4
+                return true
+            case 11: // FRINTZ
+                let r = a.rounded(.towardZero)
+                v[rd] = (isD ? r.bitPattern : UInt64(Float(r).bitPattern), 0)
+                pc &+= 4
+                return true
+            case 12: // FRINTA
+                let r = a.rounded(.toNearestOrAwayFromZero)
+                v[rd] = (isD ? r.bitPattern : UInt64(Float(r).bitPattern), 0)
+                pc &+= 4
+                return true
+            default:
+                break
+            }
+        }
+
+        // Scalar Floating-Point 3-source: FMADD / FMSUB / FNMADD / FNMSUB
+        if (insn & 0xFF00_0000) == 0x1F00_0000 {
+            let ftype = (insn >> 22) & 0x3
+            let isD = (ftype == 1)
+            let o1 = (insn >> 21) & 1
+            let rm = Int((insn >> 16) & 0x1F)
+            let o0 = (insn >> 15) & 1
+            let ra = Int((insn >> 10) & 0x1F)
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            let n = isD ? Double(bitPattern: v[rn].0) : Double(Float(bitPattern: UInt32(truncatingIfNeeded: v[rn].0)))
+            let m = isD ? Double(bitPattern: v[rm].0) : Double(Float(bitPattern: UInt32(truncatingIfNeeded: v[rm].0)))
+            let a = isD ? Double(bitPattern: v[ra].0) : Double(Float(bitPattern: UInt32(truncatingIfNeeded: v[ra].0)))
+            let res: Double
+            switch (o1, o0) {
+            case (0, 0): res = a + (n * m)      // FMADD
+            case (0, 1): res = a - (n * m)      // FMSUB
+            case (1, 0): res = -(a + (n * m))   // FNMADD
+            default:     res = (n * m) - a      // FNMSUB
+            }
+            v[rd] = (isD ? res.bitPattern : UInt64(Float(res).bitPattern), 0)
+            pc &+= 4
+            return true
+        }
+
+        // Scalar Floating-Point Conditional Select: FCSEL
+        if (insn & 0xFF20_0C00) == 0x1E20_0C00 {
+            let isD = ((insn >> 22) & 0x3) == 1
+            let rm = Int((insn >> 16) & 0x1F)
+            let cond = (insn >> 12) & 0xF
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            let picked = evalCond(cond) ? v[rn].0 : v[rm].0
+            v[rd] = (isD ? picked : (picked & 0xFFFF_FFFF), 0)
+            pc &+= 4
+            return true
         }
 
         // Scalar Floating-Point: FMOV (GPR <-> FP), SCVTF, UCVTF, FCVTZS, FCVTZU
@@ -1325,6 +1482,8 @@ public final class ARM64Emulator {
 
     private func readVec(at addr: UInt64, size: Int) -> (UInt64, UInt64) {
         switch size {
+        case 1: return (UInt64(memory.readUInt8(at: addr)), 0)
+        case 2: return (UInt64(memory.readUInt16(at: addr)), 0)
         case 4: return (UInt64(memory.readUInt32(at: addr)), 0)
         case 8: return (memory.readUInt64(at: addr), 0)
         default: return (memory.readUInt64(at: addr), memory.readUInt64(at: addr &+ 8))
@@ -1333,6 +1492,8 @@ public final class ARM64Emulator {
 
     private func writeVec(_ vec: (UInt64, UInt64), at addr: UInt64, size: Int) {
         switch size {
+        case 1: memory.writeUInt8(at: addr, value: UInt8(truncatingIfNeeded: vec.0))
+        case 2: memory.writeUInt16(at: addr, value: UInt16(truncatingIfNeeded: vec.0))
         case 4: memory.writeUInt32(at: addr, value: UInt32(truncatingIfNeeded: vec.0))
         case 8: memory.writeUInt64(at: addr, value: vec.0)
         default:

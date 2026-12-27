@@ -181,6 +181,29 @@ public final class NativeRuntimeManager: @unchecked Sendable {
         // JNIEnv->ReleaseStringUTFChars (slot 170)
         memory.writeUInt64(at: envTableAddr &+ 170 * 8, value: registerTrap { _ in })
 
+        // JNIEnv->ThrowNew (slot 14)
+        memory.writeUInt64(at: envTableAddr &+ 14 * 8, value: registerTrap { [weak self] emu in
+            let msg = emu.memory.readCString(at: emu.x[2])
+            self?.bridge?.log(level: .error, tag: "JNI", message: "ThrowNew: \(msg)")
+            emu.x[0] = 0
+        })
+
+        // JNIEnv->FatalError (slot 18, offset 144)
+        memory.writeUInt64(at: envTableAddr &+ 18 * 8, value: registerTrap { [weak self] emu in
+            let msg = emu.memory.readCString(at: emu.x[1])
+            self?.bridge?.log(level: .error, tag: "JNI", message: "FatalError: \(msg)")
+        })
+
+        // JNIEnv->GetJavaVM (slot 219, offset 1752)
+        memory.writeUInt64(at: envTableAddr &+ 219 * 8, value: registerTrap { [weak self] emu in
+            guard let self else { return }
+            let outVMPtr = emu.x[1]
+            if outVMPtr != 0 {
+                emu.memory.writeUInt64(at: outVMPtr, value: self.javaVMPtr)
+            }
+            emu.x[0] = 0 // JNI_OK
+        })
+
         // JNIEnv->ExceptionCheck (slot 228)
         memory.writeUInt64(at: envTableAddr &+ 228 * 8, value: registerTrap { emu in
             emu.x[0] = 0
@@ -218,7 +241,7 @@ public final class NativeRuntimeManager: @unchecked Sendable {
 
     /// Resolves and loads a `.so` library from the active APK (`lib/arm64-v8a/...`) or raw ELF64 data.
     @discardableResult
-    public func loadLibrary(named nameOrPath: String) -> LoadedELFModule? {
+    public func loadLibrary(named nameOrPath: String, runJNIOnLoad: Bool = true) -> LoadedELFModule? {
         let shortName = normalizeLibName(nameOrPath)
         if let existing = loadedModules[shortName] {
             return existing
@@ -236,12 +259,12 @@ public final class NativeRuntimeManager: @unchecked Sendable {
             bridge?.log(level: .warning, tag: "ELF64Loader", message: "Native library not found in APK arm64-v8a: \(nameOrPath)")
             return nil
         }
-        return loadELFImage(image, shortName: shortName)
+        return loadELFImage(image, shortName: shortName, runJNIOnLoad: runJNIOnLoad)
     }
 
-    /// Maps an `ELF64Image` into `VirtualMemory`, applies relocations, runs `JNI_OnLoad`, and caches exports.
+    /// Maps an `ELF64Image` into `VirtualMemory`, applies relocations, optionally runs `JNI_OnLoad`, and caches exports.
     @discardableResult
-    public func loadELFImage(_ image: ELF64Image, shortName: String? = nil) -> LoadedELFModule? {
+    public func loadELFImage(_ image: ELF64Image, shortName: String? = nil, runJNIOnLoad: Bool = true) -> LoadedELFModule? {
         let libName = shortName ?? normalizeLibName(image.path)
         if let existing = loadedModules[libName] {
             return existing
@@ -254,7 +277,7 @@ public final class NativeRuntimeManager: @unchecked Sendable {
         // Load APK-bundled DT_NEEDED dependencies first (skipping Android system libraries provided by HLE).
         for dep in image.neededLibraries {
             if !isSystemAndroidLibrary(dep) && loadedModules[dep] == nil {
-                _ = loadLibrary(named: dep)
+                _ = loadLibrary(named: dep, runJNIOnLoad: false)
             }
         }
 
@@ -337,8 +360,8 @@ public final class NativeRuntimeManager: @unchecked Sendable {
             )
         )
 
-        // 5. Execute JNI_OnLoad(JavaVM*, void*) if exported
-        if let jniOnLoadAddr = exports["JNI_OnLoad"] {
+        // 5. Execute JNI_OnLoad(JavaVM*, void*) when loaded via System.load/loadLibrary (not POSIX dlopen)
+        if runJNIOnLoad, let jniOnLoadAddr = exports["JNI_OnLoad"] {
             bridge?.log(level: .info, tag: "JNI", message: String(format: "Executing %@!JNI_OnLoad at 0x%llX", libName, jniOnLoadAddr))
             let ver = emulator.call(address: jniOnLoadAddr, arguments: [javaVMPtr, 0], maxSteps: 500_000)
             bridge?.log(level: .info, tag: "JNI", message: String(format: "%@!JNI_OnLoad returned 0x%llX (%d ARM64 insns)", libName, ver, emulator.executedInstructions))
@@ -395,7 +418,7 @@ public final class NativeRuntimeManager: @unchecked Sendable {
             }
         }
 
-        let rawReturn = emulator.call(address: fnAddr, arguments: nativeArgs, maxSteps: 500_000)
+        let rawReturn = emulator.call(address: fnAddr, arguments: nativeArgs, maxSteps: 1_000_000)
         guard let paren = descriptor.lastIndex(of: ")") else { return .void }
         let retType = descriptor[descriptor.index(after: paren)...]
         switch retType.first {
@@ -753,11 +776,54 @@ public final class NativeRuntimeManager: @unchecked Sendable {
         case "pthread_equal":
             stubAddr = registerTrap { emu in emu.x[0] = (emu.x[0] == emu.x[1]) ? 1 : 0 }
 
+        case "syscall":
+            stubAddr = registerTrap { emu in
+                let num = emu.x[0]
+                switch num {
+                case 172, 178: // SYS_getpid, SYS_gettid
+                    emu.x[0] = 1000
+                default:
+                    emu.x[0] = 0
+                }
+            }
+
+        case "ALooper_forThread", "ALooper_prepare", "ALooper_acquire", "ALooper_release",
+             "ALooper_addFd", "ALooper_removeFd", "ALooper_wake", "ALooper_pollAll", "ALooper_pollOnce":
+            stubAddr = registerTrap { emu in emu.x[0] = 0 }
+
+        case "vsnprintf":
+            stubAddr = registerTrap { emu in
+                let dst = emu.x[0]
+                let cap = Int(min(emu.x[1], 65_536))
+                let fmt = emu.memory.readCString(at: emu.x[2])
+                var outBytes = Array(fmt.utf8)
+                if cap > 0 && dst != 0 {
+                    let keep = min(outBytes.count, cap - 1)
+                    outBytes = Array(outBytes.prefix(keep)) + [0]
+                    emu.memory.writeBytes(at: dst, bytes: outBytes)
+                }
+                emu.x[0] = UInt64(fmt.utf8.count)
+            }
+
+        case "puts":
+            stubAddr = registerTrap { [weak self] emu in
+                let msg = emu.memory.readCString(at: emu.x[0])
+                self?.bridge?.log(level: .info, tag: "NativeStdout", message: msg)
+                emu.x[0] = UInt64(msg.utf8.count)
+            }
+
+        case "fopen":
+            stubAddr = registerTrap { emu in emu.x[0] = 0 }
+
+        case "fclose", "fputc", "fwrite", "__register_atfork", "__stack_chk_fail":
+            stubAddr = registerTrap { emu in emu.x[0] = 0 }
+
         case "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_unlock", "pthread_mutex_destroy",
              "pthread_mutexattr_init", "pthread_mutexattr_settype", "pthread_mutexattr_destroy",
              "pthread_rwlock_init", "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
              "pthread_rwlock_tryrdlock", "pthread_rwlock_trywrlock", "pthread_rwlock_unlock", "pthread_rwlock_destroy",
              "pthread_cond_init", "pthread_cond_destroy", "pthread_cond_signal", "pthread_cond_broadcast",
+             "pthread_cond_wait", "pthread_cond_timedwait",
              "pthread_attr_init", "pthread_attr_destroy", "pthread_attr_setdetachstate", "pthread_attr_setstacksize",
              "pthread_setname_np", "__cxa_atexit", "__cxa_finalize":
             stubAddr = registerTrap { emu in emu.x[0] = 0 }
@@ -787,7 +853,7 @@ public final class NativeRuntimeManager: @unchecked Sendable {
                 guard let self else { return }
                 let path = emu.memory.readCString(at: emu.x[0])
                 self.bridge?.log(level: .info, tag: "libdl", message: "dlopen(\"\(path)\")")
-                if let mod = self.loadLibrary(named: path),
+                if let mod = self.loadLibrary(named: path, runJNIOnLoad: false),
                    let pair = self.moduleHandles.first(where: { $0.value.name == mod.name }) {
                     emu.x[0] = pair.key
                 } else {
