@@ -85,18 +85,24 @@ public final class APKRuntime: @unchecked Sendable {
         self.package = package
         self.bridge = AndroidRuntimeBridge()
         self.bridge.activityTitle = package.manifest.applicationLabel
+        self.bridge.packageName = package.manifest.packageName
+        self.bridge.resources = package.resources
+
         let probedJIT = ARM64JITEngine.probeStatus()
         self.jitStatus = probedJIT
-        let engine: ARM64JITEngine? = probedJIT.isActive ? ARM64JITEngine() : nil
+        let engine: ARM64JITEngine? = probedJIT.isActive
+            ? ARM64JITEngine(allowNativeEmit: probedJIT.isNativeEmitAllowed)
+            : nil
         self.vm = DalvikVM(dexFiles: package.dexFiles, hostBridge: self.bridge, jitEngine: engine)
         if probedJIT.isActive {
-            self.vm.maxInstructionsPerInvocation = 2_000_000
-            self.bridge.log(level: .info, tag: "JIT", message: "StikDebug ARM64 JIT etkin (\(probedJIT.detail))")
+            self.vm.maxInstructionsPerInvocation = 5_000_000
+            self.bridge.log(level: .info, tag: "JIT", message: "StikDebug JIT etkin (\(probedJIT.detail))")
         } else {
             self.bridge.log(level: .info, tag: "JIT", message: "Yorumlayıcı modu: \(probedJIT.detail)")
         }
-        self.bridge.onLayoutResRequested = { [weak self] _ in
-            self?.inflatePrimaryLayoutFallback()
+        self.bridge.onLayoutResRequested = { [weak self] resId in
+            guard resId != 0 else { return nil }
+            return self?.inflatePrimaryLayoutFallback()
         }
     }
 
@@ -153,7 +159,7 @@ public final class APKRuntime: @unchecked Sendable {
             arguments: [.object(activity), .null]
         )
 
-        // If onCreate completed without constructing a View hierarchy, try inflating a bundled XML layout.
+        // If onCreate completed without constructing a View hierarchy, try inflating an app XML layout (skipping notification templates).
         if bridge.rootView == nil, let inflated = inflatePrimaryLayoutFallback() {
             bridge.rootView = inflated
             bridge.onStateChanged?()
@@ -175,7 +181,9 @@ public final class APKRuntime: @unchecked Sendable {
     // MARK: - Clean-room Binary XML Layout Inflater
 
     private func inflatePrimaryLayoutFallback() -> AndroidViewNode? {
-        let candidates = package.layoutXMLPaths
+        let candidates = package.layoutXMLPaths.filter {
+            !$0.contains("notification_") && !$0.contains("abc_") && !$0.contains("mtrl_")
+        }
         guard !candidates.isEmpty else { return nil }
 
         let preferred = candidates.first(where: { $0.hasSuffix("/activity_main.xml") })

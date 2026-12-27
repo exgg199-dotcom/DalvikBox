@@ -95,6 +95,8 @@ public final class ToastBox {
 /// Translates core `android.*` and `java.*` invocations into native Swift state and a live UI tree.
 public final class AndroidRuntimeBridge: DalvikHostBridge {
     public var activityTitle: String = "Android App"
+    public var packageName: String = "unknown.package"
+    public var resources: ARSCResourceTable?
     public var rootView: AndroidViewNode?
     public var latestToast: String?
     public var logs: [LogEntry] = []
@@ -102,6 +104,9 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
     public var unimplementedCalls: Set<String> = []
     public var onStateChanged: (() -> Void)?
     public var onLayoutResRequested: ((Int32) -> AndroidViewNode?)?
+
+    private lazy var defaultIntent: DalvikObject = DalvikObject(className: "Landroid/content/Intent;")
+    private lazy var defaultResources: DalvikObject = DalvikObject(className: "Landroid/content/res/Resources;")
 
     public init() {}
 
@@ -155,11 +160,106 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
             switch methodName {
             case "<init>": return .void
             case "toString": return .string(arguments.first?.asString ?? "null")
+            case "getClass":
+                let clsObj = DalvikObject(className: "Ljava/lang/Class;")
+                if case .object(let obj) = arguments.first {
+                    clsObj.fields["name"] = .string(DEXFile.descriptorToJavaName(obj.className))
+                }
+                return .object(clsObj)
             case "equals":
                 guard arguments.count >= 2 else { return .int(0) }
                 return .int(arguments[0].asString == arguments[1].asString ? 1 : 0)
             case "hashCode":
                 return .int(Int32(truncatingIfNeeded: (arguments.first?.asString ?? "").hashValue))
+            default:
+                return nil
+            }
+
+        case "Ljava/lang/Thread;":
+            switch methodName {
+            case "currentThread":
+                return .object(DalvikObject(className: "Ljava/lang/Thread;"))
+            case "getDefaultUncaughtExceptionHandler":
+                return .null
+            case "setDefaultUncaughtExceptionHandler", "start":
+                return .void
+            default:
+                return nil
+            }
+
+        case "Landroid/content/Intent;":
+            guard case .object(let intentObj) = arguments.first else { return nil }
+            switch methodName {
+            case "<init>": return .void
+            case "putExtra":
+                if arguments.count >= 3 {
+                    intentObj.fields[arguments[1].asString] = arguments[2]
+                }
+                return .object(intentObj)
+            case "getStringExtra":
+                let key = arguments.count > 1 ? arguments[1].asString : ""
+                return intentObj.fields[key] ?? .null
+            case "getIntExtra":
+                let key = arguments.count > 1 ? arguments[1].asString : ""
+                let fallback = arguments.count > 2 ? arguments[2] : .int(0)
+                return intentObj.fields[key] ?? fallback
+            case "getBooleanExtra":
+                let key = arguments.count > 1 ? arguments[1].asString : ""
+                let fallback = arguments.count > 2 ? arguments[2] : .int(0)
+                return intentObj.fields[key] ?? fallback
+            default:
+                return nil
+            }
+
+        case "Landroid/content/res/Resources;":
+            switch methodName {
+            case "getString":
+                let resId = UInt32(bitPattern: arguments.count > 1 ? arguments[1].asInt : 0)
+                return .string(resources?.resolveString(resourceId: resId) ?? "")
+            case "getIdentifier":
+                return .int(0)
+            case "getConfiguration":
+                return .object(DalvikObject(className: "Landroid/content/res/Configuration;"))
+            default:
+                return nil
+            }
+
+        case "Landroid/app/AlertDialog$Builder;":
+            guard case .object(let builderObj) = arguments.first else { return nil }
+            switch methodName {
+            case "<init>": return .void
+            case "setTitle":
+                if arguments.count > 1 { builderObj.fields["title"] = .string(arguments[1].asString) }
+                return .object(builderObj)
+            case "setMessage":
+                if arguments.count > 1 { builderObj.fields["message"] = .string(arguments[1].asString) }
+                return .object(builderObj)
+            case "setPositiveButton", "setNegativeButton", "setNeutralButton":
+                if arguments.count > 1 { builderObj.fields["button"] = .string(arguments[1].asString) }
+                return .object(builderObj)
+            case "create":
+                let dialog = DalvikObject(className: "Landroid/app/AlertDialog;")
+                dialog.fields["title"] = builderObj.fields["title"] ?? .string(activityTitle)
+                dialog.fields["message"] = builderObj.fields["message"] ?? .string("")
+                return .object(dialog)
+            case "show":
+                let title = builderObj.fields["title"]?.asString ?? activityTitle
+                let msg = builderObj.fields["message"]?.asString ?? ""
+                presentAlertDialog(title: title, message: msg)
+                return .object(builderObj)
+            default:
+                return nil
+            }
+
+        case "Landroid/app/Dialog;", "Landroid/app/AlertDialog;":
+            guard case .object(let dialogObj) = arguments.first else { return nil }
+            switch methodName {
+            case "<init>", "setCancelable", "dismiss": return .void
+            case "show":
+                let title = dialogObj.fields["title"]?.asString ?? activityTitle
+                let msg = dialogObj.fields["message"]?.asString ?? ""
+                presentAlertDialog(title: title, message: msg)
+                return .void
             default:
                 return nil
             }
@@ -261,10 +361,13 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
             return handleActivity(methodName: methodName, arguments: arguments)
 
         // MARK: - Android Views & Widgets
-        case "Landroid/view/View;":
+        case "Landroid/view/View;", "Landroid/view/SurfaceView;":
             return handleView(kind: .view, methodName: methodName, arguments: arguments)
 
-        case "Landroid/view/ViewGroup;", "Landroid/widget/LinearLayout;":
+        case "Landroid/view/ViewGroup;",
+             "Landroid/widget/LinearLayout;",
+             "Landroid/widget/FrameLayout;",
+             "Landroid/widget/RelativeLayout;":
             return handleLinearLayout(methodName: methodName, arguments: arguments)
 
         case "Landroid/widget/ScrollView;":
@@ -435,6 +538,19 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
             return .null
         case "getApplicationContext":
             return arguments.first ?? .null
+        case "getPackageName":
+            return .string(packageName)
+        case "getIntent":
+            return .object(defaultIntent)
+        case "getResources":
+            return .object(defaultResources)
+        case "getApplicationInfo":
+            let info = DalvikObject(className: "Landroid/content/pm/ApplicationInfo;")
+            info.fields["packageName"] = .string(packageName)
+            info.fields["nativeLibraryDir"] = .string("/data/app/\(packageName)/lib/arm64")
+            return .object(info)
+        case "requestWindowFeature":
+            return .int(1)
         case "finish":
             isFinished = true
             log(level: .info, tag: "Activity", message: "Activity.finish() called")
@@ -443,6 +559,28 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
         default:
             return nil
         }
+    }
+
+    private func presentAlertDialog(title: String, message: String) {
+        log(level: .warning, tag: "AlertDialog", message: "\(title): \(message)")
+        let combined = message.isEmpty ? title : "\(title) — \(message)"
+        self.latestToast = combined
+        if rootView == nil {
+            let container = AndroidViewNode(kind: .linearLayout)
+            container.paddingLeft = 24
+            container.paddingTop = 24
+            container.paddingRight = 24
+            container.paddingBottom = 24
+            let titleNode = AndroidViewNode(kind: .textView)
+            titleNode.text = title
+            titleNode.textSize = 20
+            let msgNode = AndroidViewNode(kind: .textView)
+            msgNode.text = message
+            msgNode.textSize = 15
+            container.children = [titleNode, msgNode]
+            self.rootView = container
+        }
+        onStateChanged?()
     }
 
     private func ensureViewNode(for value: DalvikValue, defaultKind: AndroidViewKind) -> AndroidViewNode? {

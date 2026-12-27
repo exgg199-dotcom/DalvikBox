@@ -57,7 +57,16 @@ final class APKWorkspaceModel: ObservableObject {
         let updated = ARM64JITEngine.probeStatus()
         jitStatus = updated
         if updated.isActive && !previousActive {
-            presentToast("StikDebug ARM64 JIT aktif edildi!")
+            presentToast("StikDebug JIT aktif edildi!")
+        }
+    }
+
+    func refreshJITStatusWithDelayedRecheck() {
+        refreshJITStatus()
+        guard !jitStatus.isActive else { return }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            self?.refreshJITStatus()
         }
     }
 

@@ -144,6 +144,7 @@ public final class DalvikVM {
     private var staticFields: [String: DalvikValue] = [:]
     private var initializedClasses: Set<String> = []
     private var classLookup: [String: (DEXFile, DEXClassDef)] = [:]
+    private var codeItemCache: [String: DEXCodeItem] = [:]
 
     public init(dexFiles: [DEXFile], hostBridge: DalvikHostBridge? = nil, jitEngine: ARM64JITEngine? = nil) {
         self.dexFiles = dexFiles
@@ -248,7 +249,13 @@ public final class DalvikVM {
         in dex: DEXFile,
         arguments: [DalvikValue]
     ) throws -> DalvikValue {
-        guard let code = dex.codeItem(for: method) else {
+        let code: DEXCodeItem
+        if let cached = codeItemCache[method.id] {
+            code = cached
+        } else if let decoded = dex.codeItem(for: method) {
+            codeItemCache[method.id] = decoded
+            code = decoded
+        } else {
             return .void
         }
         try ensureClassInitialized(method.method.className)

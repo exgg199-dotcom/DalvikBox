@@ -153,7 +153,7 @@ struct LibraryView: View {
 
                 Section("Hakkında") {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("DalvikBox v1.0.3 (Açık Kaynak — MIT)")
+                        Text("DalvikBox v1.0.4 (Açık Kaynak — MIT)")
                             .font(.subheadline.bold())
                         Text("Sıfırdan saf Swift ile yazılmış APK çalıştırıcı ve inceleyici. StikDebug üzerinden JIT etkinleştirildiğinde ARM64 MAP_JIT motorunu, kapalıyken saf Swift yorumlayıcısını kullanır.")
                             .font(.caption)

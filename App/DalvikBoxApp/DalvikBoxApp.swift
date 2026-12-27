@@ -17,7 +17,7 @@ struct DalvikBoxApp: App {
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
-                        workspace.refreshJITStatus()
+                        workspace.refreshJITStatusWithDelayedRecheck()
                     }
                 }
         }

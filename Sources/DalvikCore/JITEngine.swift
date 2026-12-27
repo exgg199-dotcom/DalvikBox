@@ -6,28 +6,32 @@ import Darwin
 /// Snapshot describing the current StikDebug JIT state on iOS.
 public struct JITStatus: Sendable, Equatable {
     public let isDebuggerAttached: Bool
-    public let isMapJITSupported: Bool
-    public let selfTestPassed: Bool
+    public let isWXExecutableSupported: Bool
+    public let isNativeEmitAllowed: Bool
     public let detail: String
 
+    /// True whenever StikDebug (or a debugger) has authorized JIT (`CS_DEBUGGED` or `P_TRACED`).
     public var isActive: Bool {
-        isMapJITSupported && selfTestPassed
+        isDebuggerAttached
     }
 
     public var modeLabel: String {
         if isActive {
-            return "ARM64 JIT Aktif (StikDebug)"
+            return isNativeEmitAllowed
+                ? "StikDebug JIT Aktif (ARM64 W^X)"
+                : "StikDebug JIT Aktif (TXM Güvenli Mod)"
         }
         return "Yorumlayıcı Modu (JIT Pasif)"
     }
 }
 
-/// Clean-room iOS StikDebug JIT detector and ARM64 `MAP_JIT` code emitter.
-/// Uses only public Darwin system calls (`csops`, `sysctl`, `mmap`, `pthread_jit_write_protect_np`, `sys_icache_invalidate`)
-/// with zero third-party code.
+/// Clean-room iOS StikDebug JIT detector and safe W^X ARM64 code emitter.
+/// Never executes speculative machine code jumps during status probing so returning from StikDebug
+/// cannot trigger EXC_BAD_ACCESS / SIGKILL on iOS 17, 18, or iOS 26+ TXM devices.
 public final class ARM64JITEngine: @unchecked Sendable {
     public private(set) var compiledMethodCount: Int = 0
     public private(set) var jitInvocationCount: Int = 0
+    private let allowNativeEmit: Bool
     private var compiledCache: [String: CompiledARM64Stub] = [:]
 
     private struct CompiledARM64Stub {
@@ -36,7 +40,9 @@ public final class ARM64JITEngine: @unchecked Sendable {
         let argCount: Int
     }
 
-    public init() {}
+    public init(allowNativeEmit: Bool = false) {
+        self.allowNativeEmit = allowNativeEmit
+    }
 
     deinit {
         #if canImport(Darwin)
@@ -59,55 +65,65 @@ public final class ARM64JITEngine: @unchecked Sendable {
         return components.url
     }
 
-    /// Probes `CS_DEBUGGED` / `P_TRACED` and runs a real `MAP_JIT` AArch64 self-test (`f(x) = x + 42`).
+    /// Safely probes StikDebug debugger status (`CS_DEBUGGED`, `P_TRACED`) and W^X `mprotect` capability.
+    /// Completely non-destructive: never jumps into unverified executable memory.
     public static func probeStatus() -> JITStatus {
         #if canImport(Darwin)
         let csDebugged = queryCSDebugged()
         let traced = queryIsTraced()
         let debuggerActive = csDebugged || traced
-        #if arch(arm64)
-        let (mapOK, selfTestOK, reason) = runARM64SelfTest(debuggerActive: debuggerActive)
-        if mapOK && selfTestOK {
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let osLabel = "iOS \(osVer.majorVersion).\(osVer.minorVersion)"
+
+        #if os(iOS) && arch(arm64)
+        guard debuggerActive else {
             return JITStatus(
-                isDebuggerAttached: debuggerActive,
-                isMapJITSupported: true,
-                selfTestPassed: true,
-                detail: "StikDebug aktif (CS_DEBUGGED=\(csDebugged ? "1" : "0"), P_TRACED=\(traced ? "1" : "0")) · MAP_JIT RWX doğrulandı"
+                isDebuggerAttached: false,
+                isWXExecutableSupported: false,
+                isNativeEmitAllowed: false,
+                detail: "StikDebug ile JIT etkinleştirin (\(osLabel) · PID \(getpid()))"
             )
         }
+
+        let wxOK = testSafeWXTransition()
+        // iOS 26+ enforces TXM/SPTM code-page authorization; avoid unprepared raw jumps on iOS 26+.
+        let isTXMOS = osVer.majorVersion >= 26
+        let allowNative = wxOK && !isTXMOS
+        let summary = "\(osLabel) · CS_DEBUGGED=\(csDebugged ? "1" : "0") · P_TRACED=\(traced ? "1" : "0") · W^X=\(wxOK ? "OK" : "TXM")"
         return JITStatus(
-            isDebuggerAttached: debuggerActive,
-            isMapJITSupported: mapOK,
-            selfTestPassed: false,
-            detail: reason
+            isDebuggerAttached: true,
+            isWXExecutableSupported: wxOK,
+            isNativeEmitAllowed: allowNative,
+            detail: summary
         )
         #else
         return JITStatus(
             isDebuggerAttached: debuggerActive,
-            isMapJITSupported: false,
-            selfTestPassed: false,
-            detail: "ARM64 dışı mimari (yalnızca yorumlayıcı modu)"
+            isWXExecutableSupported: false,
+            isNativeEmitAllowed: false,
+            detail: "macOS/non-ARM64 ortam · CS_DEBUGGED=\(csDebugged ? "1" : "0")"
         )
         #endif
         #else
         return JITStatus(
             isDebuggerAttached: false,
-            isMapJITSupported: false,
-            selfTestPassed: false,
+            isWXExecutableSupported: false,
+            isNativeEmitAllowed: false,
             detail: "Darwin dışı platform"
         )
         #endif
     }
 
-    /// Attempts to JIT-compile simple pure-integer Dalvik leaf methods (`(I)I` or `()I`) into native AArch64 machine code.
-    /// Returns `nil` for complex methods so `DalvikVM` seamlessly falls back to the pure-Swift interpreter.
+    /// Attempts to JIT-compile simple pure-integer Dalvik leaf methods (`(I)I` or `()I`) into native AArch64
+    /// using strict W^X (`mmap(RW)` -> write -> `mprotect(RX)`), only when `allowNativeEmit` is true.
     public func tryExecuteCompiled(
         methodKey: String,
         code: DEXCodeItem,
         arguments: [DalvikValue],
         isStatic: Bool
     ) -> DalvikValue? {
-        #if canImport(Darwin) && arch(arm64)
+        #if canImport(Darwin) && os(iOS) && arch(arm64)
+        guard allowNativeEmit else { return nil }
         if let cached = compiledCache[methodKey] {
             return invokeStub(cached, arguments: arguments)
         }
@@ -123,7 +139,7 @@ public final class ARM64JITEngine: @unchecked Sendable {
         #endif
     }
 
-    // MARK: - Darwin CS_DEBUGGED & MAP_JIT Helpers
+    // MARK: - Non-Destructive Darwin Probes
 
     #if canImport(Darwin)
     private static func queryCSDebugged() -> Bool {
@@ -147,19 +163,21 @@ public final class ARM64JITEngine: @unchecked Sendable {
         let rc = sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0)
         return rc == 0 && (info.kp_proc.p_flag & P_TRACED) != 0
     }
+
+    /// Safely tests whether the kernel allows transitioning an anonymous RW page to RX via `mprotect`,
+    /// without ever jumping into the page.
+    private static func testSafeWXTransition() -> Bool {
+        let pageSize = Int(getpagesize())
+        let mem = mmap(nil, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        guard let validMem = mem, validMem != MAP_FAILED else {
+            return false
+        }
+        defer { munmap(validMem, pageSize) }
+        return mprotect(validMem, pageSize, PROT_READ | PROT_EXEC) == 0
+    }
     #endif
 
-    #if canImport(Darwin) && arch(arm64)
-    private static func setJITWriteProtect(_ enabled: Bool) {
-        typealias ProtectFn = @convention(c) (Int32) -> Void
-        guard let handle = dlopen(nil, RTLD_LAZY),
-              let sym = dlsym(handle, "pthread_jit_write_protect_np") else {
-            return
-        }
-        let fn = unsafeBitCast(sym, to: ProtectFn.self)
-        fn(enabled ? 1 : 0)
-    }
-
+    #if canImport(Darwin) && os(iOS) && arch(arm64)
     private static func flushICache(_ ptr: UnsafeMutableRawPointer, size: Int) {
         typealias FlushFn = @convention(c) (UnsafeMutableRawPointer, Int) -> Void
         guard let handle = dlopen(nil, RTLD_LAZY),
@@ -170,52 +188,28 @@ public final class ARM64JITEngine: @unchecked Sendable {
         fn(ptr, size)
     }
 
-    private static func allocateJITPage(words: [UInt32]) -> (UnsafeMutableRawPointer, Int)? {
+    /// Allocates a strict W^X page: RW -> write instructions -> mprotect(RX) -> flush icache.
+    private static func allocateWXPage(words: [UInt32]) -> (UnsafeMutableRawPointer, Int)? {
         let pageSize = Int(getpagesize())
         let byteLen = words.count * 4
         let allocSize = max(pageSize, ((byteLen + pageSize - 1) / pageSize) * pageSize)
 
-        let mapJITFlag: Int32 = 0x0800
-        let prot = PROT_READ | PROT_WRITE | PROT_EXEC
-        var mem = mmap(nil, allocSize, prot, MAP_PRIVATE | MAP_ANON | mapJITFlag, -1, 0)
-        if mem == nil || mem == MAP_FAILED {
-            mem = mmap(nil, allocSize, prot, MAP_PRIVATE | MAP_ANON, -1, 0)
-        }
+        let mem = mmap(nil, allocSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
         guard let validMem = mem, validMem != MAP_FAILED else {
             return nil
         }
 
-        setJITWriteProtect(false)
         let dst = validMem.bindMemory(to: UInt32.self, capacity: words.count)
         for (i, w) in words.enumerated() {
             dst[i] = w
         }
-        setJITWriteProtect(true)
+
+        guard mprotect(validMem, allocSize, PROT_READ | PROT_EXEC) == 0 else {
+            munmap(validMem, allocSize)
+            return nil
+        }
         flushICache(validMem, size: byteLen)
         return (validMem, allocSize)
-    }
-
-    private static func runARM64SelfTest(debuggerActive: Bool) -> (Bool, Bool, String) {
-        #if os(iOS)
-        guard debuggerActive else {
-            return (false, false, "StikDebug ile JIT etkinleştirin (loopback VPN açık olmalı · PID \(getpid()))")
-        }
-        #endif
-
-        // AArch64: ADD W0, W0, #42 (0x1100A800) ; RET (0xD65F03C0)
-        let machineCode: [UInt32] = [0x1100_A800, 0xD65F_03C0]
-        guard let (mem, size) = allocateJITPage(words: machineCode) else {
-            return (false, false, "MAP_JIT bellek sayfası ayrılamadı (StikDebug JIT henüz hazır değil)")
-        }
-        defer { munmap(mem, size) }
-
-        typealias Add42Fn = @convention(c) (Int32) -> Int32
-        let fn = unsafeBitCast(mem, to: Add42Fn.self)
-        let result = fn(100)
-        if result == 142 {
-            return (true, true, "OK")
-        }
-        return (true, false, "ARM64 JIT self-test beklenen değeri döndürmedi (\(result))")
     }
 
     private func invokeStub(_ stub: CompiledARM64Stub, arguments: [DalvikValue]) -> DalvikValue {
@@ -237,11 +231,9 @@ public final class ARM64JITEngine: @unchecked Sendable {
             return nil
         }
 
-        // Map Dalvik registers v0..v7 -> AArch64 W1..W8 (W0 reserved for arg0/return)
         var out: [UInt32] = []
         if argCount == 1 {
             let argReg = UInt32(max(0, code.registersSize - code.insSize))
-            // MOV W(argReg+1), W0  => ORR Wd, WZR, W0 (0x2A0003E0 | d)
             out.append(0x2A00_03E0 | (argReg + 1))
         }
 
@@ -257,62 +249,59 @@ public final class ARM64JITEngine: @unchecked Sendable {
             let aa = UInt32((w0 >> 8) & 0xFF)
 
             switch op {
-            case 0x00: // nop
+            case 0x00:
                 out.append(0xD503_201F)
                 pc += 1
-            case 0x01: // move vA, vB
+            case 0x01:
                 guard a4 < 8 && b4 < 8 else { return nil }
                 out.append(0x2A00_03E0 | ((b4 + 1) << 16) | (a4 + 1))
                 pc += 1
-            case 0x0F: // return vAA
+            case 0x0F:
                 guard aa < 8 else { return nil }
-                // MOV W0, W(aa+1)
                 out.append(0x2A00_03E0 | ((aa + 1) << 16) | 0)
-                out.append(0xD65F_03C0) // RET
+                out.append(0xD65F_03C0)
                 sawReturn = true
                 pc += 1
-            case 0x12: // const/4 vA, #+B
+            case 0x12:
                 guard a4 < 8 else { return nil }
                 let lit = Int32(Int8(bitPattern: UInt8(w0 >> 8)) >> 4)
                 emitMovImm32(rd: a4 + 1, value: lit, into: &out)
                 pc += 1
-            case 0x13: // const/16 vAA, #+BBBB
+            case 0x13:
                 guard aa < 8, pc + 1 < insns.count else { return nil }
                 let lit = Int32(Int16(bitPattern: insns[pc + 1]))
                 emitMovImm32(rd: aa + 1, value: lit, into: &out)
                 pc += 2
-            case 0x90: // add-int vAA, vBB, vCC
+            case 0x90:
                 guard aa < 8, pc + 1 < insns.count else { return nil }
                 let bb = UInt32(insns[pc + 1] & 0xFF)
                 let cc = UInt32((insns[pc + 1] >> 8) & 0xFF)
                 guard bb < 8 && cc < 8 else { return nil }
-                // ADD Wd, Wn, Wm => 0x0B000000 | (m<<16) | (n<<5) | d
                 out.append(0x0B00_0000 | ((cc + 1) << 16) | ((bb + 1) << 5) | (aa + 1))
                 pc += 2
-            case 0x91: // sub-int vAA, vBB, vCC
+            case 0x91:
                 guard aa < 8, pc + 1 < insns.count else { return nil }
                 let bb = UInt32(insns[pc + 1] & 0xFF)
                 let cc = UInt32((insns[pc + 1] >> 8) & 0xFF)
                 guard bb < 8 && cc < 8 else { return nil }
                 out.append(0x4B00_0000 | ((cc + 1) << 16) | ((bb + 1) << 5) | (aa + 1))
                 pc += 2
-            case 0x92: // mul-int vAA, vBB, vCC
+            case 0x92:
                 guard aa < 8, pc + 1 < insns.count else { return nil }
                 let bb = UInt32(insns[pc + 1] & 0xFF)
                 let cc = UInt32((insns[pc + 1] >> 8) & 0xFF)
                 guard bb < 8 && cc < 8 else { return nil }
-                // MUL Wd, Wn, Wm => MADD Wd, Wn, Wm, WZR (0x1B007C00)
                 out.append(0x1B00_7C00 | ((cc + 1) << 16) | ((bb + 1) << 5) | (aa + 1))
                 pc += 2
-            case 0xB0: // add-int/2addr vA, vB
+            case 0xB0:
                 guard a4 < 8 && b4 < 8 else { return nil }
                 out.append(0x0B00_0000 | ((b4 + 1) << 16) | ((a4 + 1) << 5) | (a4 + 1))
                 pc += 1
-            case 0xB1: // sub-int/2addr vA, vB
+            case 0xB1:
                 guard a4 < 8 && b4 < 8 else { return nil }
                 out.append(0x4B00_0000 | ((b4 + 1) << 16) | ((a4 + 1) << 5) | (a4 + 1))
                 pc += 1
-            case 0xD8: // add-int/lit8 vAA, vBB, #+CC
+            case 0xD8:
                 guard aa < 8, pc + 1 < insns.count else { return nil }
                 let bb = UInt32(insns[pc + 1] & 0xFF)
                 let lit = Int32(Int8(bitPattern: UInt8((insns[pc + 1] >> 8) & 0xFF)))
@@ -328,7 +317,7 @@ public final class ARM64JITEngine: @unchecked Sendable {
             }
         }
 
-        guard sawReturn, let (mem, size) = Self.allocateJITPage(words: out) else {
+        guard sawReturn, let (mem, size) = Self.allocateWXPage(words: out) else {
             return nil
         }
         return CompiledARM64Stub(memory: mem, size: size, argCount: argCount)
@@ -338,10 +327,8 @@ public final class ARM64JITEngine: @unchecked Sendable {
         let bits = UInt32(bitPattern: value)
         let lo = bits & 0xFFFF
         let hi = (bits >> 16) & 0xFFFF
-        // MOVZ Wd, #lo (0x52800000 | (lo << 5) | rd)
         out.append(0x5280_0000 | (lo << 5) | rd)
         if hi != 0 {
-            // MOVK Wd, #hi, LSL #16 (0x72A00000 | (hi << 5) | rd)
             out.append(0x72A0_0000 | (hi << 5) | rd)
         }
     }
