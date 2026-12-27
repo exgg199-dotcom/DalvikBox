@@ -340,7 +340,7 @@ public final class NativeRuntimeManager: @unchecked Sendable {
         // 5. Execute JNI_OnLoad(JavaVM*, void*) if exported
         if let jniOnLoadAddr = exports["JNI_OnLoad"] {
             bridge?.log(level: .info, tag: "JNI", message: String(format: "Executing %@!JNI_OnLoad at 0x%llX", libName, jniOnLoadAddr))
-            let ver = emulator.call(address: jniOnLoadAddr, arguments: [javaVMPtr, 0], maxSteps: 100_000)
+            let ver = emulator.call(address: jniOnLoadAddr, arguments: [javaVMPtr, 0], maxSteps: 500_000)
             bridge?.log(level: .info, tag: "JNI", message: String(format: "%@!JNI_OnLoad returned 0x%llX (%d ARM64 insns)", libName, ver, emulator.executedInstructions))
         }
 
@@ -395,7 +395,7 @@ public final class NativeRuntimeManager: @unchecked Sendable {
             }
         }
 
-        let rawReturn = emulator.call(address: fnAddr, arguments: nativeArgs, maxSteps: 200_000)
+        let rawReturn = emulator.call(address: fnAddr, arguments: nativeArgs, maxSteps: 500_000)
         guard let paren = descriptor.lastIndex(of: ")") else { return .void }
         let retType = descriptor[descriptor.index(after: paren)...]
         switch retType.first {
@@ -414,7 +414,7 @@ public final class NativeRuntimeManager: @unchecked Sendable {
 
     // MARK: - Bionic libc / liblog / libdl HLE Shims
 
-    private func resolveBionicHLESymbol(_ name: String, trackMissing: inout [String]) -> UInt64 {
+    internal func resolveBionicHLESymbol(_ name: String, trackMissing: inout [String]) -> UInt64 {
         if let cached = symbolStubAddresses[name] {
             return cached
         }
@@ -463,6 +463,34 @@ public final class NativeRuntimeManager: @unchecked Sendable {
                 }
                 emu.x[0] = newPtr
             }
+
+        case "posix_memalign":
+            stubAddr = registerTrap { emu in
+                let outPtrAddr = emu.x[0]
+                let rawAlign = max(UInt64(16), min(emu.x[1], 65_536))
+                let size = Int(min(emu.x[2], 64 * 1024 * 1024))
+                let ptr = emu.memory.allocateHeap(size: size, alignment: rawAlign)
+                if outPtrAddr != 0 {
+                    emu.memory.writeUInt64(at: outPtrAddr, value: ptr)
+                }
+                emu.x[0] = 0
+            }
+
+        case "aligned_alloc", "memalign":
+            stubAddr = registerTrap { emu in
+                let rawAlign = max(UInt64(16), min(emu.x[0], 65_536))
+                let size = Int(min(emu.x[1], 64 * 1024 * 1024))
+                emu.x[0] = emu.memory.allocateHeap(size: size, alignment: rawAlign)
+            }
+
+        case "mmap", "mmap64":
+            stubAddr = registerTrap { emu in
+                let size = max(4096, Int(min(emu.x[1], 64 * 1024 * 1024)))
+                emu.x[0] = emu.memory.allocateHeap(size: size, alignment: 4096)
+            }
+
+        case "munmap", "mprotect", "madvise":
+            stubAddr = registerTrap { emu in emu.x[0] = 0 }
 
         case "free", "_ZdlPv", "_ZdaPv":
             stubAddr = registerTrap { _ in }
@@ -608,6 +636,12 @@ public final class NativeRuntimeManager: @unchecked Sendable {
         case "access":
             stubAddr = registerTrap { emu in emu.x[0] = 0 }
 
+        case "open", "openat":
+            stubAddr = registerTrap { emu in emu.x[0] = UInt64(bitPattern: -1) }
+
+        case "close", "sched_yield", "usleep", "nanosleep", "sigaction", "prctl", "dl_iterate_phdr":
+            stubAddr = registerTrap { emu in emu.x[0] = 0 }
+
         case "__errno":
             stubAddr = registerTrap { [weak self] emu in
                 emu.x[0] = self?.errnoAddr ?? 0
@@ -616,8 +650,37 @@ public final class NativeRuntimeManager: @unchecked Sendable {
         case "android_get_device_api_level":
             stubAddr = registerTrap { emu in emu.x[0] = 34 }
 
+        case "__system_property_get":
+            stubAddr = registerTrap { emu in
+                let propName = emu.memory.readCString(at: emu.x[0])
+                let dst = emu.x[1]
+                let val: String
+                switch propName {
+                case "ro.build.version.sdk": val = "34"
+                case "ro.build.version.release": val = "14"
+                case "ro.product.cpu.abi", "ro.product.cpu.abilist": val = "arm64-v8a"
+                case "ro.product.model", "ro.hardware", "ro.product.brand", "ro.product.manufacturer": val = "DalvikBox"
+                default: val = ""
+                }
+                if dst != 0 {
+                    var bytes = Array(val.utf8)
+                    bytes.append(0)
+                    emu.memory.writeBytes(at: dst, bytes: bytes)
+                }
+                emu.x[0] = UInt64(val.utf8.count)
+            }
+
         case "getpid", "gettid":
             stubAddr = registerTrap { emu in emu.x[0] = 1000 }
+
+        case "getpagesize":
+            stubAddr = registerTrap { emu in emu.x[0] = 4096 }
+
+        case "getauxval":
+            stubAddr = registerTrap { emu in
+                // AT_PAGESZ (6) -> 4096
+                emu.x[0] = (emu.x[0] == 6) ? 4096 : 0
+            }
 
         case "sysconf":
             stubAddr = registerTrap { emu in
@@ -626,9 +689,77 @@ public final class NativeRuntimeManager: @unchecked Sendable {
                 emu.x[0] = (sc == 39 || sc == 30) ? 4096 : 4
             }
 
-        case "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_unlock", "pthread_mutex_destroy",
+        case "clock_gettime":
+            stubAddr = registerTrap { emu in
+                let tpPtr = emu.x[1]
+                if tpPtr != 0 {
+                    let now = Date().timeIntervalSince1970
+                    let sec = Int64(now)
+                    let nsec = Int64((now - Double(sec)) * 1_000_000_000.0)
+                    emu.memory.writeUInt64(at: tpPtr, value: UInt64(bitPattern: sec))
+                    emu.memory.writeUInt64(at: tpPtr &+ 8, value: UInt64(bitPattern: max(0, nsec)))
+                }
+                emu.x[0] = 0
+            }
+
+        case "gettimeofday":
+            stubAddr = registerTrap { emu in
+                let tvPtr = emu.x[0]
+                if tvPtr != 0 {
+                    let now = Date().timeIntervalSince1970
+                    let sec = Int64(now)
+                    let usec = Int64((now - Double(sec)) * 1_000_000.0)
+                    emu.memory.writeUInt64(at: tvPtr, value: UInt64(bitPattern: sec))
+                    emu.memory.writeUInt64(at: tvPtr &+ 8, value: UInt64(bitPattern: max(0, usec)))
+                }
+                emu.x[0] = 0
+            }
+
+        case "__cxa_guard_acquire":
+            stubAddr = registerTrap { emu in
+                let guardPtr = emu.x[0]
+                let alreadyInit = (guardPtr != 0) && (emu.memory.readUInt8(at: guardPtr) != 0)
+                emu.x[0] = alreadyInit ? 0 : 1
+            }
+
+        case "__cxa_guard_release":
+            stubAddr = registerTrap { emu in
+                let guardPtr = emu.x[0]
+                if guardPtr != 0 {
+                    emu.memory.writeUInt8(at: guardPtr, value: 1)
+                }
+                emu.x[0] = 0
+            }
+
+        case "__cxa_guard_abort":
+            stubAddr = registerTrap { _ in }
+
+        case "pthread_once":
+            stubAddr = registerTrap { emu in
+                let oncePtr = emu.x[0]
+                let initFn = emu.x[1]
+                if oncePtr != 0 && emu.memory.readUInt32(at: oncePtr) == 0 {
+                    emu.memory.writeUInt32(at: oncePtr, value: 1)
+                    if initFn != 0 {
+                        emu.call(address: initFn, maxSteps: 200_000)
+                    }
+                }
+                emu.x[0] = 0
+            }
+
+        case "pthread_self":
+            stubAddr = registerTrap { emu in emu.x[0] = 1 }
+
+        case "pthread_equal":
+            stubAddr = registerTrap { emu in emu.x[0] = (emu.x[0] == emu.x[1]) ? 1 : 0 }
+
+        case "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_unlock", "pthread_mutex_destroy",
              "pthread_mutexattr_init", "pthread_mutexattr_settype", "pthread_mutexattr_destroy",
-             "__cxa_atexit", "__cxa_finalize":
+             "pthread_rwlock_init", "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
+             "pthread_rwlock_tryrdlock", "pthread_rwlock_trywrlock", "pthread_rwlock_unlock", "pthread_rwlock_destroy",
+             "pthread_cond_init", "pthread_cond_destroy", "pthread_cond_signal", "pthread_cond_broadcast",
+             "pthread_attr_init", "pthread_attr_destroy", "pthread_attr_setdetachstate", "pthread_attr_setstacksize",
+             "pthread_setname_np", "__cxa_atexit", "__cxa_finalize":
             stubAddr = registerTrap { emu in emu.x[0] = 0 }
 
         case "pthread_key_create":

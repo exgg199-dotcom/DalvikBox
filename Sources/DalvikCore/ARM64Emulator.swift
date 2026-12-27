@@ -172,12 +172,16 @@ public final class ARM64Emulator {
     @discardableResult
     public func call(address: UInt64, arguments: [UInt64] = [], maxSteps: Int = 300_000) -> UInt64 {
         let savedX = x
+        let savedV = v
         let savedSP = sp
         let savedPC = pc
+        let savedFlags = (flagN, flagZ, flagC, flagV)
         defer {
             x = savedX
+            v = savedV
             sp = savedSP
             pc = savedPC
+            (flagN, flagZ, flagC, flagV) = savedFlags
         }
 
         // Allocate fresh aligned stack frame for nested call safety
@@ -768,7 +772,24 @@ public final class ARM64Emulator {
             return true
         }
 
-        // Load/Store Exclusive & Ordered (LDXR/STXR/LDAXR/STLXR/LDAR/STLR/CAS)
+        // ARMv8.1 Compare-And-Swap: CAS / CASA / CASL / CASAL
+        if (insn & 0x3FA0_7C00) == 0x08A0_7C00 {
+            let sizeBits = Int((insn >> 30) & 0x3)
+            let rs = Int((insn >> 16) & 0x1F)
+            let rn = Int((insn >> 5) & 0x1F)
+            let rt = Int(insn & 0x1F)
+            let addr = readReg(rn, is64: true, spFor31: true)
+            let oldVal = readSizedUnsigned(addr: addr, sizeBits: sizeBits)
+            let expected = maskToSize(readReg(rs, is64: sizeBits == 3), sizeBits: sizeBits)
+            if oldVal == expected {
+                writeSized(addr: addr, value: readReg(rt, is64: sizeBits == 3), sizeBits: sizeBits)
+            }
+            writeReg(rs, value: oldVal, is64: sizeBits == 3)
+            pc &+= 4
+            return true
+        }
+
+        // Load/Store Exclusive & Ordered (LDXR/STXR/LDAXR/STLXR/LDAR/STLR)
         if (insn & 0x3F00_0000) == 0x0800_0000 {
             let sizeBits = Int((insn >> 30) & 0x3)
             let isLoad = (insn & 0x0040_0000) != 0
@@ -782,9 +803,38 @@ public final class ARM64Emulator {
             } else {
                 performMemAccess(addr: addr, rt: rt, sizeBits: sizeBits, opc: 0)
                 if isExclusive {
-                    writeReg(rs, value: 0, is64: false) // 0 = store-exclusive succeeded
+                    writeReg(rs, value: 0, is64: false)
                 }
             }
+            pc &+= 4
+            return true
+        }
+
+        // ARMv8.1 LSE Atomics: LDADD / LDCLR / LDEOR / LDSET / SWP
+        if (insn & 0x3F20_0C00) == 0x3820_0000 {
+            let sizeBits = Int((insn >> 30) & 0x3)
+            let opc = (insn >> 12) & 0x7
+            let isSwap = (insn & 0x0000_8000) != 0
+            let rs = Int((insn >> 16) & 0x1F)
+            let rn = Int((insn >> 5) & 0x1F)
+            let rt = Int(insn & 0x1F)
+            let addr = readReg(rn, is64: true, spFor31: true)
+            let oldVal = readSizedUnsigned(addr: addr, sizeBits: sizeBits)
+            let operand = readReg(rs, is64: sizeBits == 3)
+            let newVal: UInt64
+            if isSwap {
+                newVal = operand
+            } else {
+                switch opc {
+                case 0: newVal = oldVal &+ operand      // LDADD
+                case 1: newVal = oldVal & ~operand      // LDCLR
+                case 2: newVal = oldVal ^ operand       // LDEOR
+                case 3: newVal = oldVal | operand       // LDSET
+                default: newVal = oldVal
+                }
+            }
+            writeSized(addr: addr, value: newVal, sizeBits: sizeBits)
+            writeReg(rt, value: oldVal, is64: sizeBits == 3)
             pc &+= 4
             return true
         }
@@ -954,26 +1004,323 @@ public final class ARM64Emulator {
             return true
         }
 
-        // Common SIMD zeroing (MOVI Vd.2D/4S, #0 or EOR Vd.16B, Vd, Vd)
-        if (insn & 0xBF00_0000) == 0x0F00_0000 || (insn & 0xBFE0_FC00) == 0x2E20_1C00 {
+        // Advanced SIMD 3-same integer/bitwise: ADD, SUB, AND, BIC, ORR/MOV, ORN, EOR, BSL, BIT, BIF, CMEQ
+        if (insn & 0x9F20_0400) == 0x0E20_0400 {
+            let isQ = (insn & 0x4000_0000) != 0
+            let isU = (insn & 0x2000_0000) != 0
+            let size = Int((insn >> 22) & 0x3)
+            let rm = Int((insn >> 16) & 0x1F)
+            let opcode = (insn >> 11) & 0x1F
+            let rn = Int((insn >> 5) & 0x1F)
             let rd = Int(insn & 0x1F)
-            v[rd] = (0, 0)
+            let a = v[rn]
+            let b = v[rm]
+
+            if opcode == 0x03 { // Bitwise 3-same
+                let resLo: UInt64
+                let resHi: UInt64
+                switch (isU, size) {
+                case (false, 0): (resLo, resHi) = (a.0 & b.0, a.1 & b.1)                     // AND
+                case (false, 1): (resLo, resHi) = (a.0 & ~b.0, a.1 & ~b.1)                   // BIC
+                case (false, 2): (resLo, resHi) = (a.0 | b.0, a.1 | b.1)                     // ORR / MOV
+                case (false, 3): (resLo, resHi) = (a.0 | ~b.0, a.1 | ~b.1)                   // ORN
+                case (true, 0):  (resLo, resHi) = (a.0 ^ b.0, a.1 ^ b.1)                     // EOR
+                case (true, 1):  // BSL: (d & n) | (~d & m)
+                    let d = v[rd]
+                    (resLo, resHi) = ((d.0 & a.0) | (~d.0 & b.0), (d.1 & a.1) | (~d.1 & b.1))
+                case (true, 2):  // BIT: (m & n) | (~m & d)
+                    let d = v[rd]
+                    (resLo, resHi) = ((b.0 & a.0) | (~b.0 & d.0), (b.1 & a.1) | (~b.1 & d.1))
+                default:         // BIF: (~m & n) | (m & d)
+                    let d = v[rd]
+                    (resLo, resHi) = ((~b.0 & a.0) | (b.0 & d.0), (~b.1 & a.1) | (b.1 & d.1))
+                }
+                v[rd] = isQ ? (resLo, resHi) : (resLo, 0)
+                pc &+= 4
+                return true
+            }
+
+            if opcode == 0x10 { // ADD (U=0) / SUB (U=1) across 8B/16B/4H/8H/2S/4S/2D
+                v[rd] = simdAddSub(a, b, size: size, isSub: isU, isQ: isQ)
+                pc &+= 4
+                return true
+            }
+
+            if opcode == 0x11 && isU { // CMEQ
+                v[rd] = simdCmpEq(a, b, size: size, isQ: isQ)
+                pc &+= 4
+                return true
+            }
+        }
+
+        // Advanced SIMD Copy: DUP (general), INS (general), UMOV, SMOV, DUP (element)
+        if (insn & 0x9FE0_8400) == 0x0E00_0400 {
+            let isQ = (insn & 0x4000_0000) != 0
+            let op = (insn >> 29) & 1
+            let imm5 = Int((insn >> 16) & 0x1F)
+            let imm4 = Int((insn >> 11) & 0xF)
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            let tz = imm5.trailingZeroBitCount
+            let laneBits = min(3, tz) // 0=8b, 1=16b, 2=32b, 3=64b
+            let laneIdx = imm5 >> (laneBits + 1)
+
+            if op == 0 && imm4 == 1 { // DUP Vd.T, Rn
+                let val = readReg(rn, is64: true)
+                v[rd] = simdDup(val, laneBits: laneBits, isQ: isQ)
+                pc &+= 4
+                return true
+            }
+            if op == 0 && imm4 == 3 { // INS Vd.Ts[idx], Rn
+                var dst = v[rd]
+                simdSetLane(&dst, laneBits: laneBits, index: laneIdx, value: readReg(rn, is64: true))
+                v[rd] = dst
+                pc &+= 4
+                return true
+            }
+            if op == 0 && (imm4 == 5 || imm4 == 7) { // SMOV (5) / UMOV (7) Rd, Vn.Ts[idx]
+                let raw = simdGetLane(v[rn], laneBits: laneBits, index: laneIdx)
+                let val: UInt64 = (imm4 == 5) ? UInt64(bitPattern: signExtend(raw, bits: 8 << laneBits)) : raw
+                writeReg(rd, value: val, is64: isQ)
+                pc &+= 4
+                return true
+            }
+            if op == 0 && imm4 == 0 { // DUP Vd.T, Vn.Ts[idx]
+                let laneVal = simdGetLane(v[rn], laneBits: laneBits, index: laneIdx)
+                v[rd] = simdDup(laneVal, laneBits: laneBits, isQ: isQ)
+                pc &+= 4
+                return true
+            }
+        }
+
+        // Scalar Floating-Point: FMOV (GPR <-> FP), SCVTF, UCVTF, FCVTZS, FCVTZU
+        if (insn & 0x5F20_FC00) == 0x1E20_0000 {
+            let is64GPR = (insn & 0x8000_0000) != 0
+            let ftype = (insn >> 22) & 0x3 // 0=S(32), 1=D(64)
+            let opcode = (insn >> 16) & 0x7
+            let rmode = (insn >> 19) & 0x3
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            if rmode == 0 && opcode == 6 { // FMOV Rd, Vn
+                writeReg(rd, value: v[rn].0, is64: is64GPR)
+                pc &+= 4
+                return true
+            }
+            if rmode == 0 && opcode == 7 { // FMOV Vd, Rn
+                v[rd] = (readReg(rn, is64: is64GPR), 0)
+                pc &+= 4
+                return true
+            }
+            if rmode == 0 && (opcode == 2 || opcode == 3) { // SCVTF / UCVTF
+                let src = readReg(rn, is64: is64GPR)
+                let dbl: Double = (opcode == 2)
+                    ? (is64GPR ? Double(Int64(bitPattern: src)) : Double(Int32(truncatingIfNeeded: src)))
+                    : Double(src)
+                v[rd] = (ftype == 1 ? dbl.bitPattern : UInt64(Float(dbl).bitPattern), 0)
+                pc &+= 4
+                return true
+            }
+            if rmode == 3 && (opcode == 0 || opcode == 1) { // FCVTZS / FCVTZU
+                let dbl: Double = (ftype == 1)
+                    ? Double(bitPattern: v[rn].0)
+                    : Double(Float(bitPattern: UInt32(truncatingIfNeeded: v[rn].0)))
+                let outVal: UInt64
+                if opcode == 0 {
+                    if dbl.isNaN {
+                        outVal = 0
+                    } else if dbl >= Double(Int64.max) {
+                        outVal = UInt64(bitPattern: Int64.max)
+                    } else if dbl <= Double(Int64.min) {
+                        outVal = UInt64(bitPattern: Int64.min)
+                    } else {
+                        outVal = UInt64(bitPattern: Int64(dbl))
+                    }
+                } else {
+                    if dbl.isNaN || dbl <= 0 {
+                        outVal = 0
+                    } else if dbl >= Double(UInt64.max) {
+                        outVal = UInt64.max
+                    } else {
+                        outVal = UInt64(dbl)
+                    }
+                }
+                writeReg(rd, value: outVal, is64: is64GPR)
+                pc &+= 4
+                return true
+            }
+        }
+
+        // Scalar Floating-Point 2-source: FMUL / FDIV / FADD / FSUB
+        if (insn & 0xFF20_0C00) == 0x1E20_0800 {
+            let isD = ((insn >> 22) & 0x3) == 1
+            let rm = Int((insn >> 16) & 0x1F)
+            let opcode = (insn >> 12) & 0xF
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            let a = isD ? Double(bitPattern: v[rn].0) : Double(Float(bitPattern: UInt32(truncatingIfNeeded: v[rn].0)))
+            let b = isD ? Double(bitPattern: v[rm].0) : Double(Float(bitPattern: UInt32(truncatingIfNeeded: v[rm].0)))
+            let res: Double? = switch opcode {
+            case 0: a * b
+            case 1: a / b
+            case 2: a + b
+            case 3: a - b
+            default: nil
+            }
+            if let res {
+                v[rd] = (isD ? res.bitPattern : UInt64(Float(res).bitPattern), 0)
+                pc &+= 4
+                return true
+            }
+        }
+
+        // Scalar Floating-Point Compare: FCMP
+        if (insn & 0xFF20_FC07) == 0x1E20_2000 {
+            let isD = ((insn >> 22) & 0x3) == 1
+            let rm = Int((insn >> 16) & 0x1F)
+            let rn = Int((insn >> 5) & 0x1F)
+            let isZero = (insn & 0x8) != 0
+            let a = isD ? Double(bitPattern: v[rn].0) : Double(Float(bitPattern: UInt32(truncatingIfNeeded: v[rn].0)))
+            let b = isZero ? 0.0 : (isD ? Double(bitPattern: v[rm].0) : Double(Float(bitPattern: UInt32(truncatingIfNeeded: v[rm].0))))
+            if a.isNaN || b.isNaN {
+                flagN = false; flagZ = false; flagC = true; flagV = true
+            } else if a == b {
+                flagN = false; flagZ = true; flagC = true; flagV = false
+            } else if a < b {
+                flagN = true; flagZ = false; flagC = false; flagV = false
+            } else {
+                flagN = false; flagZ = false; flagC = true; flagV = false
+            }
             pc &+= 4
             return true
         }
 
-        // DUP Vd.2D, Xn (used by Clang for zeroing / struct copy with XZR)
-        if (insn & 0xFFFF_FC00) == 0x4E08_0C00 {
-            let rn = Int((insn >> 5) & 0x1F)
+        // SIMD Modified Immediate: MOVI / MVNI / FMOV imm (immh == 0)
+        if (insn & 0x9FF8_0000) == 0x0F00_0000 {
             let rd = Int(insn & 0x1F)
-            let val = readReg(rn, is64: true)
-            v[rd] = (val, val)
+            let imm8 = UInt64(((insn >> 16) & 0x7) << 5 | ((insn >> 5) & 0x1F))
+            v[rd] = (imm8 == 0) ? (0, 0) : (imm8, imm8)
             pc &+= 4
             return true
         }
 
         onWarning?(String(format: "Unsupported AArch64 instruction 0x%08X at pc=0x%llX", insn, pc))
         return false
+    }
+
+    private func simdAddSub(_ a: (UInt64, UInt64), _ b: (UInt64, UInt64), size: Int, isSub: Bool, isQ: Bool) -> (UInt64, UInt64) {
+        func laneOp(_ x: UInt64, _ y: UInt64) -> UInt64 {
+            switch size {
+            case 3: // 64-bit
+                return isSub ? (x &- y) : (x &+ y)
+            case 2: // 2x32-bit
+                let lo = isSub ? (UInt32(truncatingIfNeeded: x) &- UInt32(truncatingIfNeeded: y)) : (UInt32(truncatingIfNeeded: x) &+ UInt32(truncatingIfNeeded: y))
+                let hi = isSub ? (UInt32(truncatingIfNeeded: x >> 32) &- UInt32(truncatingIfNeeded: y >> 32)) : (UInt32(truncatingIfNeeded: x >> 32) &+ UInt32(truncatingIfNeeded: y >> 32))
+                return UInt64(lo) | (UInt64(hi) << 32)
+            case 1: // 4x16-bit
+                var out: UInt64 = 0
+                for i in 0..<4 {
+                    let s = i * 16
+                    let lx = UInt16(truncatingIfNeeded: x >> s)
+                    let ly = UInt16(truncatingIfNeeded: y >> s)
+                    let r = isSub ? (lx &- ly) : (lx &+ ly)
+                    out |= UInt64(r) << s
+                }
+                return out
+            default: // 8x8-bit
+                var out: UInt64 = 0
+                for i in 0..<8 {
+                    let s = i * 8
+                    let lx = UInt8(truncatingIfNeeded: x >> s)
+                    let ly = UInt8(truncatingIfNeeded: y >> s)
+                    let r = isSub ? (lx &- ly) : (lx &+ ly)
+                    out |= UInt64(r) << s
+                }
+                return out
+            }
+        }
+        return (laneOp(a.0, b.0), isQ ? laneOp(a.1, b.1) : 0)
+    }
+
+    private func simdCmpEq(_ a: (UInt64, UInt64), _ b: (UInt64, UInt64), size: Int, isQ: Bool) -> (UInt64, UInt64) {
+        let bits = 8 << size
+        let mask: UInt64 = bits == 64 ? UInt64.max : ((UInt64(1) << bits) &- 1)
+        func eq64(_ x: UInt64, _ y: UInt64) -> UInt64 {
+            var out: UInt64 = 0
+            var shift = 0
+            while shift < 64 {
+                if ((x >> shift) & mask) == ((y >> shift) & mask) {
+                    out |= mask << shift
+                }
+                shift += bits
+            }
+            return out
+        }
+        return (eq64(a.0, b.0), isQ ? eq64(a.1, b.1) : 0)
+    }
+
+    private func simdDup(_ val: UInt64, laneBits: Int, isQ: Bool) -> (UInt64, UInt64) {
+        let bits = 8 << laneBits
+        let mask: UInt64 = bits == 64 ? UInt64.max : ((UInt64(1) << bits) &- 1)
+        let elem = val & mask
+        var packed: UInt64 = 0
+        var shift = 0
+        while shift < 64 {
+            packed |= elem << shift
+            shift += bits
+        }
+        return (packed, isQ ? packed : 0)
+    }
+
+    private func simdGetLane(_ vec: (UInt64, UInt64), laneBits: Int, index: Int) -> UInt64 {
+        let bits = 8 << laneBits
+        let laneCount = 128 / bits
+        let bitOffset = (index & (laneCount - 1)) * bits
+        let mask: UInt64 = bits == 64 ? UInt64.max : ((UInt64(1) << bits) &- 1)
+        if bitOffset < 64 {
+            return (vec.0 >> bitOffset) & mask
+        }
+        return (vec.1 >> (bitOffset - 64)) & mask
+    }
+
+    private func simdSetLane(_ vec: inout (UInt64, UInt64), laneBits: Int, index: Int, value: UInt64) {
+        let bits = 8 << laneBits
+        let laneCount = 128 / bits
+        let bitOffset = (index & (laneCount - 1)) * bits
+        let mask: UInt64 = bits == 64 ? UInt64.max : ((UInt64(1) << bits) &- 1)
+        let elem = value & mask
+        if bitOffset < 64 {
+            vec.0 = (vec.0 & ~(mask << bitOffset)) | (elem << bitOffset)
+        } else {
+            let hiOff = bitOffset - 64
+            vec.1 = (vec.1 & ~(mask << hiOff)) | (elem << hiOff)
+        }
+    }
+
+    private func readSizedUnsigned(addr: UInt64, sizeBits: Int) -> UInt64 {
+        switch sizeBits {
+        case 0: return UInt64(memory.readUInt8(at: addr))
+        case 1: return UInt64(memory.readUInt16(at: addr))
+        case 2: return UInt64(memory.readUInt32(at: addr))
+        default: return memory.readUInt64(at: addr)
+        }
+    }
+
+    private func writeSized(addr: UInt64, value: UInt64, sizeBits: Int) {
+        switch sizeBits {
+        case 0: memory.writeUInt8(at: addr, value: UInt8(value & 0xFF))
+        case 1: memory.writeUInt16(at: addr, value: UInt16(value & 0xFFFF))
+        case 2: memory.writeUInt32(at: addr, value: UInt32(value & 0xFFFF_FFFF))
+        default: memory.writeUInt64(at: addr, value: value)
+        }
+    }
+
+    private func maskToSize(_ value: UInt64, sizeBits: Int) -> UInt64 {
+        switch sizeBits {
+        case 0: return value & 0xFF
+        case 1: return value & 0xFFFF
+        case 2: return value & 0xFFFF_FFFF
+        default: return value
+        }
     }
 
     private func readVec(at addr: UInt64, size: Int) -> (UInt64, UInt64) {

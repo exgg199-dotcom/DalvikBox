@@ -147,6 +147,73 @@ final class DalvikCoreTests: XCTestCase {
         XCTAssertEqual(posResult, 1234)
     }
 
+    func testARM64SIMDAdd2DAndCASAL() {
+        let emu = ARM64Emulator()
+        let base: UInt64 = 0x2000_2000
+
+        // Test 0x4EE08443 (ADD V3.2D, V2.2D, V0.2D) from libunity.so!JNI_OnLoad
+        // LDR Q2, [X0] ; LDR Q0, [X1] ; ADD V3.2D, V2.2D, V0.2D ; STR Q3, [X2] ; RET
+        emu.memory.writeUInt32(at: base + 0, value: 0x3DC0_0002)
+        emu.memory.writeUInt32(at: base + 4, value: 0x3DC0_0020)
+        emu.memory.writeUInt32(at: base + 8, value: 0x4EE0_8443)
+        emu.memory.writeUInt32(at: base + 12, value: 0x3D80_0043)
+        emu.memory.writeUInt32(at: base + 16, value: 0xD65F_03C0)
+
+        let vecA = emu.memory.allocateHeap(size: 16, alignment: 16)
+        let vecB = emu.memory.allocateHeap(size: 16, alignment: 16)
+        let vecOut = emu.memory.allocateHeap(size: 16, alignment: 16)
+        emu.memory.writeUInt64(at: vecA, value: 100)
+        emu.memory.writeUInt64(at: vecA + 8, value: 0x1_0000_0005)
+        emu.memory.writeUInt64(at: vecB, value: 23)
+        emu.memory.writeUInt64(at: vecB + 8, value: 0x2_0000_0007)
+
+        emu.call(address: base, arguments: [vecA, vecB, vecOut])
+        XCTAssertEqual(emu.memory.readUInt64(at: vecOut), 123)
+        XCTAssertEqual(emu.memory.readUInt64(at: vecOut + 8), 0x3_0000_000C)
+
+        // Test CASAL W0, W1, [X2] (0x88E0FC41)
+        let casFn: UInt64 = 0x2000_3000
+        emu.memory.writeUInt32(at: casFn + 0, value: 0x88E0_FC41)
+        emu.memory.writeUInt32(at: casFn + 4, value: 0xD65F_03C0)
+
+        let lockAddr = emu.memory.allocateHeap(size: 8)
+        emu.memory.writeUInt32(at: lockAddr, value: 0)
+
+        // Matching CAS: 0 -> 1, returns old value 0
+        let old1 = emu.call(address: casFn, arguments: [0, 1, lockAddr])
+        XCTAssertEqual(old1, 0)
+        XCTAssertEqual(emu.memory.readUInt32(at: lockAddr), 1)
+
+        // Non-matching CAS: expects 0, sees 1 -> keeps 1, returns old value 1
+        let old2 = emu.call(address: casFn, arguments: [0, 2, lockAddr])
+        XCTAssertEqual(old2, 1)
+        XCTAssertEqual(emu.memory.readUInt32(at: lockAddr), 1)
+    }
+
+    func testBionicHLEPageSizeAndCxaGuard() {
+        let runtime = NativeRuntimeManager()
+        var missing: [String] = []
+
+        let getpagesizeFn = runtime.resolveBionicHLESymbol("getpagesize", trackMissing: &missing)
+        let schedYieldFn = runtime.resolveBionicHLESymbol("sched_yield", trackMissing: &missing)
+        let mmapFn = runtime.resolveBionicHLESymbol("mmap", trackMissing: &missing)
+        let guardAcqFn = runtime.resolveBionicHLESymbol("__cxa_guard_acquire", trackMissing: &missing)
+        let guardRelFn = runtime.resolveBionicHLESymbol("__cxa_guard_release", trackMissing: &missing)
+
+        XCTAssertTrue(missing.isEmpty)
+        XCTAssertEqual(runtime.emulator.call(address: getpagesizeFn), 4096)
+        XCTAssertEqual(runtime.emulator.call(address: schedYieldFn), 0)
+
+        let mapped = runtime.emulator.call(address: mmapFn, arguments: [0, 8192, 3, 0x22, UInt64(bitPattern: -1), 0])
+        XCTAssertNotEqual(mapped, 0)
+        XCTAssertEqual(mapped % 4096, 0)
+
+        let guardVar = runtime.memory.allocateHeap(size: 8)
+        XCTAssertEqual(runtime.emulator.call(address: guardAcqFn, arguments: [guardVar]), 1)
+        _ = runtime.emulator.call(address: guardRelFn, arguments: [guardVar])
+        XCTAssertEqual(runtime.emulator.call(address: guardAcqFn, arguments: [guardVar]), 0)
+    }
+
     private func buildMinimalAArch64ELF() -> Data {
         // Layout (single PT_LOAD covering [0 ..< 0x400]):
         // 0x000: ELF64 header (64 bytes)
