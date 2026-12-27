@@ -209,7 +209,8 @@ public final class DalvikVM {
                            className: clsDesc,
                            methodName: methodName,
                            descriptor: match.method.descriptor,
-                           arguments: arguments
+                           arguments: arguments,
+                           isStatic: match.isStatic
                        ) {
                         return nativeResult
                     }

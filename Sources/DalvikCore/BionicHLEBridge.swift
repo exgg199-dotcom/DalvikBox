@@ -162,6 +162,13 @@ public final class NativeRuntimeManager: @unchecked Sendable {
             emu.x[0] = handle
         })
 
+        // JNIEnv->GetStringUTFLength (slot 168)
+        memory.writeUInt64(at: envTableAddr &+ 168 * 8, value: registerTrap { [weak self] emu in
+            guard let self else { return }
+            let str = self.jniStrings[emu.x[1]] ?? ""
+            emu.x[0] = UInt64(str.utf8.count)
+        })
+
         // JNIEnv->GetStringUTFChars (slot 169)
         memory.writeUInt64(at: envTableAddr &+ 169 * 8, value: registerTrap { [weak self] emu in
             guard let self else { return }
@@ -169,6 +176,14 @@ public final class NativeRuntimeManager: @unchecked Sendable {
             let isCopyPtr = emu.x[2]
             if isCopyPtr != 0 { emu.memory.writeUInt8(at: isCopyPtr, value: 1) }
             emu.x[0] = emu.memory.writeCString(str)
+        })
+
+        // JNIEnv->ReleaseStringUTFChars (slot 170)
+        memory.writeUInt64(at: envTableAddr &+ 170 * 8, value: registerTrap { _ in })
+
+        // JNIEnv->ExceptionCheck (slot 228)
+        memory.writeUInt64(at: envTableAddr &+ 228 * 8, value: registerTrap { emu in
+            emu.x[0] = 0
         })
 
         // JNIEnv->RegisterNatives (slot 215)
@@ -337,7 +352,8 @@ public final class NativeRuntimeManager: @unchecked Sendable {
         className: String,
         methodName: String,
         descriptor: String,
-        arguments: [DalvikValue]
+        arguments: [DalvikValue],
+        isStatic: Bool = false
     ) -> DalvikValue? {
         let key = "\(className).\(methodName)\(descriptor)"
         let fnAddr: UInt64
@@ -351,27 +367,35 @@ public final class NativeRuntimeManager: @unchecked Sendable {
             fnAddr = exported
         }
 
-        // Marshal Dalvik arguments to AArch64 JNI calling convention: X0=JNIEnv*, X1=this/jclass, X2..X7=args
+        // Marshal Dalvik arguments to AArch64 JNI calling convention:
+        // Instance: X0=JNIEnv*, X1=this, X2..X7=args
+        // Static:   X0=JNIEnv*, X1=jclass, X2..X7=args
         var nativeArgs: [UInt64] = [jniEnvPtr]
-        if arguments.isEmpty {
+        if isStatic {
+            let clsHandle = nextJNIHandle
+            nextJNIHandle &+= 1
+            jniClasses[clsHandle] = DEXFile.descriptorToJavaName(className).replacingOccurrences(of: ".", with: "/")
+            nativeArgs.append(clsHandle)
+        } else if arguments.isEmpty {
             nativeArgs.append(0)
-        } else {
-            for arg in arguments.prefix(7) {
-                switch arg {
-                case .int(let v): nativeArgs.append(UInt64(bitPattern: Int64(v)))
-                case .long(let v): nativeArgs.append(UInt64(bitPattern: v))
-                case .string(let s):
-                    let h = nextJNIHandle
-                    nextJNIHandle &+= 1
-                    jniStrings[h] = s
-                    nativeArgs.append(h)
-                default:
-                    nativeArgs.append(0)
-                }
+        }
+
+        for arg in arguments {
+            guard nativeArgs.count < 8 else { break }
+            switch arg {
+            case .int(let v): nativeArgs.append(UInt64(bitPattern: Int64(v)))
+            case .long(let v): nativeArgs.append(UInt64(bitPattern: v))
+            case .string(let s):
+                let h = nextJNIHandle
+                nextJNIHandle &+= 1
+                jniStrings[h] = s
+                nativeArgs.append(h)
+            default:
+                nativeArgs.append(0)
             }
         }
 
-        let rawReturn = emulator.call(address: fnAddr, arguments: nativeArgs, maxSteps: 100_000)
+        let rawReturn = emulator.call(address: fnAddr, arguments: nativeArgs, maxSteps: 200_000)
         guard let paren = descriptor.lastIndex(of: ")") else { return .void }
         let retType = descriptor[descriptor.index(after: paren)...]
         switch retType.first {
@@ -443,7 +467,7 @@ public final class NativeRuntimeManager: @unchecked Sendable {
         case "free", "_ZdlPv", "_ZdaPv":
             stubAddr = registerTrap { _ in }
 
-        case "memcpy", "memmove":
+        case "memcpy", "memmove", "__memcpy_chk":
             stubAddr = registerTrap { emu in
                 let dst = emu.x[0], src = emu.x[1], len = Int(min(emu.x[2], 32 * 1024 * 1024))
                 let data = emu.memory.readBytes(at: src, count: len)
@@ -451,16 +475,37 @@ public final class NativeRuntimeManager: @unchecked Sendable {
                 emu.x[0] = dst
             }
 
-        case "memset":
+        case "memset", "__memset_chk":
             stubAddr = registerTrap { emu in
                 let dst = emu.x[0], val = UInt8(emu.x[1] & 0xFF), len = Int(min(emu.x[2], 32 * 1024 * 1024))
                 emu.memory.writeBytes(at: dst, bytes: [UInt8](repeating: val, count: len))
                 emu.x[0] = dst
             }
 
+        case "memcmp":
+            stubAddr = registerTrap { emu in
+                let len = Int(min(emu.x[2], 1024 * 1024))
+                let a = emu.memory.readBytes(at: emu.x[0], count: len)
+                let b = emu.memory.readBytes(at: emu.x[1], count: len)
+                var diff: Int64 = 0
+                for i in 0..<len {
+                    if a[i] != b[i] {
+                        diff = Int64(a[i]) - Int64(b[i])
+                        break
+                    }
+                }
+                emu.x[0] = UInt64(bitPattern: diff)
+            }
+
         case "strlen":
             stubAddr = registerTrap { emu in
                 emu.x[0] = UInt64(emu.memory.readCString(at: emu.x[0]).utf8.count)
+            }
+
+        case "strnlen":
+            stubAddr = registerTrap { emu in
+                let maxLen = Int(min(emu.x[1], 65_536))
+                emu.x[0] = UInt64(emu.memory.readCString(at: emu.x[0], maxLength: maxLen).utf8.count)
             }
 
         case "strcmp":
@@ -478,7 +523,7 @@ public final class NativeRuntimeManager: @unchecked Sendable {
                 emu.x[0] = a == b ? 0 : (a < b ? UInt64(bitPattern: -1) : 1)
             }
 
-        case "strcpy", "strncpy":
+        case "strcpy", "strncpy", "__strcpy_chk", "__strncpy_chk":
             stubAddr = registerTrap { emu in
                 let dst = emu.x[0]
                 let src = emu.memory.readCString(at: emu.x[1])
@@ -487,6 +532,81 @@ public final class NativeRuntimeManager: @unchecked Sendable {
                 emu.memory.writeBytes(at: dst, bytes: bytes)
                 emu.x[0] = dst
             }
+
+        case "strcat", "strncat", "__strcat_chk":
+            stubAddr = registerTrap { emu in
+                let dst = emu.x[0]
+                let existing = emu.memory.readCString(at: dst)
+                let extra = emu.memory.readCString(at: emu.x[1])
+                var bytes = Array((existing + extra).utf8)
+                bytes.append(0)
+                emu.memory.writeBytes(at: dst, bytes: bytes)
+                emu.x[0] = dst
+            }
+
+        case "strdup":
+            stubAddr = registerTrap { emu in
+                let s = emu.memory.readCString(at: emu.x[0])
+                emu.x[0] = emu.memory.writeCString(s)
+            }
+
+        case "strchr":
+            stubAddr = registerTrap { emu in
+                let base = emu.x[0]
+                let target = UInt8(emu.x[1] & 0xFF)
+                let s = emu.memory.readCString(at: base)
+                let bytes = Array(s.utf8)
+                if let idx = bytes.firstIndex(of: target) {
+                    emu.x[0] = base &+ UInt64(idx)
+                } else {
+                    emu.x[0] = 0
+                }
+            }
+
+        case "strrchr":
+            stubAddr = registerTrap { emu in
+                let base = emu.x[0]
+                let target = UInt8(emu.x[1] & 0xFF)
+                let s = emu.memory.readCString(at: base)
+                let bytes = Array(s.utf8)
+                if let idx = bytes.lastIndex(of: target) {
+                    emu.x[0] = base &+ UInt64(idx)
+                } else {
+                    emu.x[0] = 0
+                }
+            }
+
+        case "snprintf":
+            stubAddr = registerTrap { emu in
+                let dst = emu.x[0]
+                let cap = Int(min(emu.x[1], 65_536))
+                let fmt = emu.memory.readCString(at: emu.x[2])
+                let formatted = Self.formatSimplePrintf(fmt: fmt, args: [emu.x[3], emu.x[4], emu.x[5], emu.x[6]], memory: emu.memory)
+                var outBytes = Array(formatted.utf8)
+                if cap > 0 {
+                    let keep = min(outBytes.count, cap - 1)
+                    outBytes = Array(outBytes.prefix(keep)) + [0]
+                    emu.memory.writeBytes(at: dst, bytes: outBytes)
+                }
+                emu.x[0] = UInt64(formatted.utf8.count)
+            }
+
+        case "sprintf":
+            stubAddr = registerTrap { emu in
+                let dst = emu.x[0]
+                let fmt = emu.memory.readCString(at: emu.x[1])
+                let formatted = Self.formatSimplePrintf(fmt: fmt, args: [emu.x[2], emu.x[3], emu.x[4], emu.x[5]], memory: emu.memory)
+                var outBytes = Array(formatted.utf8)
+                outBytes.append(0)
+                emu.memory.writeBytes(at: dst, bytes: outBytes)
+                emu.x[0] = UInt64(formatted.utf8.count)
+            }
+
+        case "getenv":
+            stubAddr = registerTrap { emu in emu.x[0] = 0 }
+
+        case "access":
+            stubAddr = registerTrap { emu in emu.x[0] = 0 }
 
         case "__errno":
             stubAddr = registerTrap { [weak self] emu in

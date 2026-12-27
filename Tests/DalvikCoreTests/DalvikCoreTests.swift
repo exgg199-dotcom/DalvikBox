@@ -127,6 +127,26 @@ final class DalvikCoreTests: XCTestCase {
         XCTAssertGreaterThan(nativeMgr.emulator.executedInstructions, 5)
     }
 
+    func testARM64BitfieldSXTWInstruction() {
+        let emu = ARM64Emulator()
+        let base: UInt64 = 0x1000_0000
+        // Program:
+        //   MOV W8, X0 (ORR W8, WZR, W0 = 0x2A0003E8)
+        //   SXTW X21, W8 (0x93407D15 — exact opcode encountered in libmain.so!)
+        //   MOV X0, X21 (ORR X0, XZR, X21 = 0xAA1503E0)
+        //   RET (0xD65F03C0)
+        emu.memory.writeUInt32(at: base, value: 0x2A00_03E8)
+        emu.memory.writeUInt32(at: base + 4, value: 0x9340_7D15)
+        emu.memory.writeUInt32(at: base + 8, value: 0xAA15_03E0)
+        emu.memory.writeUInt32(at: base + 12, value: 0xD65F_03C0)
+
+        let negResult = emu.call(address: base, arguments: [0x0000_0000_FFFF_FFF0]) // -16 in 32-bit
+        XCTAssertEqual(Int64(bitPattern: negResult), -16)
+
+        let posResult = emu.call(address: base, arguments: [1234])
+        XCTAssertEqual(posResult, 1234)
+    }
+
     private func buildMinimalAArch64ELF() -> Data {
         // Layout (single PT_LOAD covering [0 ..< 0x400]):
         // 0x000: ELF64 header (64 bytes)

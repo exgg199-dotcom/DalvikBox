@@ -184,8 +184,56 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
                 return .null
             case "setDefaultUncaughtExceptionHandler", "start":
                 return .void
+            case "getClass":
+                let clsObj = DalvikObject(className: "Ljava/lang/Class;")
+                clsObj.fields["name"] = .string("java.lang.Thread")
+                return .object(clsObj)
             default:
                 return nil
+            }
+
+        case "Ljava/lang/Class;":
+            switch methodName {
+            case "forName":
+                let clsObj = DalvikObject(className: "Ljava/lang/Class;")
+                clsObj.fields["name"] = .string(arguments.first?.asString ?? "java.lang.Object")
+                return .object(clsObj)
+            case "getName", "getSimpleName":
+                if case .object(let obj) = arguments.first {
+                    return obj.fields["name"] ?? .string("java.lang.Object")
+                }
+                return .string("java.lang.Object")
+            default:
+                return nil
+            }
+
+        case "Ljava/util/concurrent/CountDownLatch;":
+            switch methodName {
+            case "<init>", "countDown", "await": return .void
+            case "getCount": return .long(0)
+            default: return nil
+            }
+
+        case "Landroid/view/SurfaceHolder;":
+            switch methodName {
+            case "setFormat", "addCallback", "removeCallback", "setFixedSize": return .void
+            default: return nil
+            }
+
+        case "Landroid/view/WindowManager;":
+            switch methodName {
+            case "getDefaultDisplay":
+                return .object(DalvikObject(className: "Landroid/view/Display;"))
+            default:
+                return nil
+            }
+
+        case "Landroid/view/Display;":
+            switch methodName {
+            case "getRotation": return .int(0)
+            case "getWidth": return .int(1170)
+            case "getHeight": return .int(2532)
+            default: return nil
             }
 
         case "Landroid/content/Intent;":
@@ -558,6 +606,12 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
             return .object(info)
         case "requestWindowFeature":
             return .int(1)
+        case "getSystemService":
+            let svc = arguments.count > 1 ? arguments[1].asString : ""
+            if svc == "window" {
+                return .object(DalvikObject(className: "Landroid/view/WindowManager;"))
+            }
+            return .object(DalvikObject(className: "Ljava/lang/Object;"))
         case "finish":
             isFinished = true
             log(level: .info, tag: "Activity", message: "Activity.finish() called")
@@ -640,6 +694,14 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
                 node.onClickListener = nil
             }
             return .void
+        case "getHolder":
+            return .object(DalvikObject(className: "Landroid/view/SurfaceHolder;"))
+        case "getResources":
+            return .object(defaultResources)
+        case "setFocusable", "setFocusableInTouchMode", "setContentDescription", "setOnApplyWindowInsetsListener":
+            return .void
+        case "requestFocus":
+            return .int(1)
         default:
             return nil
         }

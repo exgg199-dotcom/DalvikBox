@@ -146,6 +146,7 @@ public final class ARM64Emulator {
 
     public let memory: VirtualMemory
     public var x: [UInt64] = Array(repeating: 0, count: 31)
+    public var v: [(UInt64, UInt64)] = Array(repeating: (0, 0), count: 32)
     public var sp: UInt64 = 0x7FFF_000F_0000
     public var pc: UInt64 = 0
     public var tpidrEl0: UInt64 = 0x6000_0000_0000
@@ -169,7 +170,7 @@ public final class ARM64Emulator {
     }
 
     @discardableResult
-    public func call(address: UInt64, arguments: [UInt64] = [], maxSteps: Int = 200_000) -> UInt64 {
+    public func call(address: UInt64, arguments: [UInt64] = [], maxSteps: Int = 300_000) -> UInt64 {
         let savedX = x
         let savedSP = sp
         let savedPC = pc
@@ -180,7 +181,7 @@ public final class ARM64Emulator {
         }
 
         // Allocate fresh aligned stack frame for nested call safety
-        sp = (savedSP &- 0x1000) & ~UInt64(0xF)
+        sp = (savedSP &- 0x2000) & ~UInt64(0xF)
         for i in 0..<min(arguments.count, 8) {
             x[i] = arguments[i]
         }
@@ -284,10 +285,76 @@ public final class ARM64Emulator {
         return Int64(bitPattern: value << shift) >> shift
     }
 
+    private func rotateRight(_ value: UInt64, by shift: Int, width: Int) -> UInt64 {
+        let s = shift % width
+        if s == 0 { return width == 64 ? value : (value & 0xFFFF_FFFF) }
+        if width == 64 {
+            return (value >> s) | (value << (64 - s))
+        } else {
+            let v32 = UInt32(truncatingIfNeeded: value)
+            return UInt64((v32 >> s) | (v32 << (32 - s)))
+        }
+    }
+
+    /// ARMv8-A `DecodeBitMasks` returning `(wmask, tmask)` for logical-immediate and bitfield instructions.
+    private func decodeBitMasks(n: UInt32, imms: UInt32, immr: UInt32, regSize: Int) -> (UInt64, UInt64)? {
+        let combined = (n << 6) | (~imms & 0x3F)
+        var len = -1
+        for bit in stride(from: 6, through: 0, by: -1) {
+            if ((combined >> bit) & 1) != 0 {
+                len = bit
+                break
+            }
+        }
+        guard len >= 1 else { return nil }
+        let esize = 1 << len
+        let levels = UInt32(esize - 1)
+        let s = imms & levels
+        let r = immr & levels
+        let diff = (s &- r) & levels
+
+        let welem: UInt64 = (s + 1 == 64) ? UInt64.max : ((UInt64(1) << (s + 1)) &- 1)
+        let telem: UInt64 = (diff + 1 == 64) ? UInt64.max : ((UInt64(1) << (diff + 1)) &- 1)
+
+        let rotWelem: UInt64
+        if r == 0 {
+            rotWelem = welem
+        } else {
+            let eMask: UInt64 = (esize == 64) ? UInt64.max : ((UInt64(1) << esize) &- 1)
+            rotWelem = ((welem >> r) | (welem << (UInt32(esize) - r))) & eMask
+        }
+
+        var wmask: UInt64 = 0
+        var tmask: UInt64 = 0
+        var pos = 0
+        while pos < regSize {
+            wmask |= rotWelem << pos
+            tmask |= telem << pos
+            pos += esize
+        }
+        return (wmask, tmask)
+    }
+
+    private func extendReg(_ value: UInt64, option: UInt32, shift: Int, is64: Bool) -> UInt64 {
+        let extended: UInt64
+        switch option {
+        case 0: extended = value & 0xFF
+        case 1: extended = value & 0xFFFF
+        case 2: extended = value & 0xFFFF_FFFF
+        case 3: extended = value
+        case 4: extended = UInt64(bitPattern: Int64(Int8(truncatingIfNeeded: value)))
+        case 5: extended = UInt64(bitPattern: Int64(Int16(truncatingIfNeeded: value)))
+        case 6: extended = UInt64(bitPattern: Int64(Int32(truncatingIfNeeded: value)))
+        default: extended = value
+        }
+        let shifted = extended << shift
+        return is64 ? shifted : (shifted & 0xFFFF_FFFF)
+    }
+
     /// Executes one 32-bit AArch64 instruction. Returns `true` to keep running.
     private func step(insn: UInt32) -> Bool {
-        // NOP / HINT
-        if (insn & 0xFFFF_F01F) == 0xD503_201F {
+        // NOP / HINT / PACIASP / AUTIASP / BTI / DMB / DSB / ISB / CLREX
+        if (insn & 0xFFFF_F01F) == 0xD503_201F || (insn & 0xFFFF_F01F) == 0xD503_301F {
             pc &+= 4
             return true
         }
@@ -310,17 +377,21 @@ public final class ARM64Emulator {
             return true
         }
 
-        // MRS Xt, TPIDR_EL0
-        if (insn & 0xFFFF_FFE0) == 0xD53B_D040 {
+        // MRS Xt, TPIDR_EL0 (and fallback MRS system reg reads returning 0)
+        if (insn & 0xFFF0_0000) == 0xD530_0000 {
             let rt = Int(insn & 0x1F)
-            writeReg(rt, value: tpidrEl0, is64: true)
+            if (insn & 0xFFFF_FFE0) == 0xD53B_D040 {
+                writeReg(rt, value: tpidrEl0, is64: true)
+            } else {
+                writeReg(rt, value: 0, is64: true)
+            }
             pc &+= 4
             return true
         }
 
-        // RET / BR / BLR
-        if (insn & 0xFFFF_FC1F) == 0xD65F_0000 {
-            let rn = Int((insn >> 5) & 0x1F)
+        // RET / BR / BLR (including RETAA/RETAB/BRAA/BLRAA variants)
+        if (insn & 0xFFFF_FC1F) == 0xD65F_0000 || insn == 0xD65F_0BFF || insn == 0xD65F_0FFF {
+            let rn = (insn & 0xFFFF_FC1F) == 0xD65F_0000 ? Int((insn >> 5) & 0x1F) : 30
             pc = readReg(rn, is64: true)
             return true
         }
@@ -403,6 +474,88 @@ public final class ARM64Emulator {
             return true
         }
 
+        // Logical (immediate): AND / ORR / EOR / ANDS
+        if (insn & 0x1F80_0000) == 0x1200_0000 {
+            let is64 = (insn & 0x8000_0000) != 0
+            let opc = (insn >> 29) & 0x3
+            let n = (insn >> 22) & 1
+            let immr = (insn >> 16) & 0x3F
+            let imms = (insn >> 10) & 0x3F
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            if let (imm, _) = decodeBitMasks(n: n, imms: imms, immr: immr, regSize: is64 ? 64 : 32) {
+                let lhs = readReg(rn, is64: is64)
+                let res: UInt64
+                switch opc {
+                case 0: res = lhs & imm
+                case 1: res = lhs | imm
+                case 2: res = lhs ^ imm
+                default:
+                    res = lhs & imm
+                    let masked = is64 ? res : (res & 0xFFFF_FFFF)
+                    flagN = is64 ? ((masked >> 63) != 0) : ((masked >> 31) != 0)
+                    flagZ = (masked == 0)
+                    flagC = false
+                    flagV = false
+                }
+                writeReg(rd, value: res, is64: is64, spFor31: opc != 3)
+                pc &+= 4
+                return true
+            }
+        }
+
+        // Bitfield: SBFM / BFM / UBFM (SXTB/SXTH/SXTW/UXTB/UXTH/LSL/LSR/ASR/UBFX/SBFX/BFI)
+        if (insn & 0x1F80_0000) == 0x1300_0000 {
+            let is64 = (insn & 0x8000_0000) != 0
+            let regSize = is64 ? 64 : 32
+            let opc = (insn >> 29) & 0x3
+            let n = (insn >> 22) & 1
+            let immr = (insn >> 16) & 0x3F
+            let imms = (insn >> 10) & 0x3F
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            if let (wmask, tmask) = decodeBitMasks(n: n, imms: imms, immr: immr, regSize: regSize) {
+                let src = readReg(rn, is64: is64)
+                let dst = (opc == 1) ? readReg(rd, is64: is64) : 0
+                let bot = (dst & ~wmask) | (rotateRight(src, by: Int(immr), width: regSize) & wmask)
+                let top: UInt64
+                if opc == 0 { // SBFM: replicate bit[imms]
+                    let signBit = (src >> imms) & 1
+                    top = signBit != 0 ? (is64 ? UInt64.max : 0xFFFF_FFFF) : 0
+                } else if opc == 1 { // BFM
+                    top = dst
+                } else { // UBFM
+                    top = 0
+                }
+                let result = (top & ~tmask) | (bot & tmask)
+                writeReg(rd, value: result, is64: is64)
+                pc &+= 4
+                return true
+            }
+        }
+
+        // EXTR (ROR immediate / bit extract)
+        if (insn & 0x1FA0_0000) == 0x1380_0000 {
+            let is64 = (insn & 0x8000_0000) != 0
+            let rm = Int((insn >> 16) & 0x1F)
+            let imms = Int((insn >> 10) & 0x3F)
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            let hi = readReg(rn, is64: is64)
+            let lo = readReg(rm, is64: is64)
+            let res: UInt64
+            if is64 {
+                res = imms == 0 ? lo : ((lo >> imms) | (hi << (64 - imms)))
+            } else {
+                let lo32 = UInt32(truncatingIfNeeded: lo)
+                let hi32 = UInt32(truncatingIfNeeded: hi)
+                res = imms == 0 ? UInt64(lo32) : UInt64((lo32 >> imms) | (hi32 << (32 - imms)))
+            }
+            writeReg(rd, value: res, is64: is64)
+            pc &+= 4
+            return true
+        }
+
         // MOVZ / MOVN / MOVK
         if (insn & 0x1F80_0000) == 0x1280_0000 {
             let is64 = (insn & 0x8000_0000) != 0
@@ -412,16 +565,12 @@ public final class ARM64Emulator {
             let rd = Int(insn & 0x1F)
             let result: UInt64
             switch opc {
-            case 0: // MOVN
-                result = ~(imm16 << hw)
-            case 2: // MOVZ
-                result = imm16 << hw
-            case 3: // MOVK
+            case 0: result = ~(imm16 << hw)
+            case 2: result = imm16 << hw
+            case 3:
                 let cur = readReg(rd, is64: is64)
-                let clearMask = ~(UInt64(0xFFFF) << hw)
-                result = (cur & clearMask) | (imm16 << hw)
-            default:
-                result = 0
+                result = (cur & ~(UInt64(0xFFFF) << hw)) | (imm16 << hw)
+            default: result = 0
             }
             writeReg(rd, value: result, is64: is64)
             pc &+= 4
@@ -441,6 +590,26 @@ public final class ARM64Emulator {
             let res = isSub
                 ? subWithFlags(lhs, imm12, is64: is64, setFlags: setFlags)
                 : addWithFlags(lhs, imm12, is64: is64, setFlags: setFlags)
+            writeReg(rd, value: res, is64: is64, spFor31: !setFlags)
+            pc &+= 4
+            return true
+        }
+
+        // ADD / ADDS / SUB / SUBS (extended register)
+        if (insn & 0x1FE0_0000) == 0x0B20_0000 {
+            let is64 = (insn & 0x8000_0000) != 0
+            let isSub = (insn & 0x4000_0000) != 0
+            let setFlags = (insn & 0x2000_0000) != 0
+            let rm = Int((insn >> 16) & 0x1F)
+            let option = (insn >> 13) & 0x7
+            let imm3 = Int((insn >> 10) & 0x7)
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            let lhs = readReg(rn, is64: is64, spFor31: true)
+            let rhs = extendReg(readReg(rm, is64: true), option: option, shift: imm3, is64: is64)
+            let res = isSub
+                ? subWithFlags(lhs, rhs, is64: is64, setFlags: setFlags)
+                : addWithFlags(lhs, rhs, is64: is64, setFlags: setFlags)
             writeReg(rd, value: res, is64: is64, spFor31: !setFlags)
             pc &+= 4
             return true
@@ -466,7 +635,7 @@ public final class ARM64Emulator {
             return true
         }
 
-        // Logical (shifted register): AND / ORR / EOR / ANDS / BIC / ORN / EON (includes MOV Rd, Rm)
+        // Logical (shifted register): AND / ORR / EOR / ANDS / BIC / ORN / EON
         if (insn & 0x1F00_0000) == 0x0A00_0000 {
             let is64 = (insn & 0x8000_0000) != 0
             let opc = (insn >> 29) & 0x3
@@ -491,6 +660,68 @@ public final class ARM64Emulator {
                 flagZ = (masked == 0)
                 flagC = false
                 flagV = false
+            }
+            writeReg(rd, value: res, is64: is64)
+            pc &+= 4
+            return true
+        }
+
+        // Data-processing (2-source): UDIV / SDIV / LSLV / LSRV / ASRV / RORV
+        if (insn & 0x5FE0_0000) == 0x1AC0_0000 {
+            let is64 = (insn & 0x8000_0000) != 0
+            let rm = Int((insn >> 16) & 0x1F)
+            let op2 = (insn >> 10) & 0x3F
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            let a = readReg(rn, is64: is64)
+            let b = readReg(rm, is64: is64)
+            let res: UInt64
+            switch op2 {
+            case 2: // UDIV
+                res = b == 0 ? 0 : (a / b)
+            case 3: // SDIV
+                if is64 {
+                    let sa = Int64(bitPattern: a), sb = Int64(bitPattern: b)
+                    res = sb == 0 ? 0 : UInt64(bitPattern: (sa == Int64.min && sb == -1) ? Int64.min : (sa / sb))
+                } else {
+                    let sa = Int32(truncatingIfNeeded: a), sb = Int32(truncatingIfNeeded: b)
+                    res = sb == 0 ? 0 : UInt64(UInt32(bitPattern: (sa == Int32.min && sb == -1) ? Int32.min : (sa / sb)))
+                }
+            case 8: // LSLV
+                res = applyShift(a, type: 0, amount: Int(b) & (is64 ? 63 : 31), is64: is64)
+            case 9: // LSRV
+                res = applyShift(a, type: 1, amount: Int(b) & (is64 ? 63 : 31), is64: is64)
+            case 10: // ASRV
+                res = applyShift(a, type: 2, amount: Int(b) & (is64 ? 63 : 31), is64: is64)
+            case 11: // RORV
+                res = rotateRight(a, by: Int(b) & (is64 ? 63 : 31), width: is64 ? 64 : 32)
+            default:
+                res = 0
+            }
+            writeReg(rd, value: res, is64: is64)
+            pc &+= 4
+            return true
+        }
+
+        // Data-processing (1-source): RBIT / REV16 / REV32 / REV / CLZ / CLS
+        if (insn & 0x5FE0_0000) == 0x5AC0_0000 {
+            let is64 = (insn & 0x8000_0000) != 0
+            let opcode = (insn >> 10) & 0x3F
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            let val = readReg(rn, is64: is64)
+            let res: UInt64
+            switch opcode {
+            case 2: // REV32 (or REV for 32-bit)
+                res = is64
+                    ? (UInt64(UInt32(truncatingIfNeeded: val).byteSwapped) | (UInt64(UInt32(truncatingIfNeeded: val >> 32).byteSwapped) << 32))
+                    : UInt64(UInt32(truncatingIfNeeded: val).byteSwapped)
+            case 3: // REV (64-bit)
+                res = val.byteSwapped
+            case 4: // CLZ
+                res = is64 ? UInt64(val.leadingZeroBitCount) : UInt64(UInt32(truncatingIfNeeded: val).leadingZeroBitCount)
+            default:
+                res = val
             }
             writeReg(rd, value: res, is64: is64)
             pc &+= 4
@@ -537,8 +768,29 @@ public final class ARM64Emulator {
             return true
         }
 
-        // LDP / STP (signed offset, pre-index, post-index)
-        if (insn & 0x3A00_0000) == 0x2800_0000 {
+        // Load/Store Exclusive & Ordered (LDXR/STXR/LDAXR/STLXR/LDAR/STLR/CAS)
+        if (insn & 0x3F00_0000) == 0x0800_0000 {
+            let sizeBits = Int((insn >> 30) & 0x3)
+            let isLoad = (insn & 0x0040_0000) != 0
+            let isExclusive = (insn & 0x0080_0000) == 0
+            let rs = Int((insn >> 16) & 0x1F)
+            let rn = Int((insn >> 5) & 0x1F)
+            let rt = Int(insn & 0x1F)
+            let addr = readReg(rn, is64: true, spFor31: true)
+            if isLoad {
+                performMemAccess(addr: addr, rt: rt, sizeBits: sizeBits, opc: 1)
+            } else {
+                performMemAccess(addr: addr, rt: rt, sizeBits: sizeBits, opc: 0)
+                if isExclusive {
+                    writeReg(rs, value: 0, is64: false) // 0 = store-exclusive succeeded
+                }
+            }
+            pc &+= 4
+            return true
+        }
+
+        // LDP / STP GPR (signed offset, pre-index, post-index)
+        if (insn & 0x3E00_0000) == 0x2800_0000 {
             let opc = (insn >> 30) & 0x3
             let isLoad = (insn & 0x0040_0000) != 0
             let mode = (insn >> 23) & 0x3 // 1=post, 2=signed, 3=pre
@@ -577,10 +829,73 @@ public final class ARM64Emulator {
             return true
         }
 
-        // LDR / STR (unsigned scaled offset)
-        if (insn & 0x3B00_0000) == 0x3900_0000 {
+        // LDP / STP SIMD/FP (Q/D/S vector registers)
+        if (insn & 0x3E00_0000) == 0x2C00_0000 {
+            let opc = (insn >> 30) & 0x3 // 0=S(4), 1=D(8), 2=Q(16)
+            let isLoad = (insn & 0x0040_0000) != 0
+            let mode = (insn >> 23) & 0x3
+            let imm7 = signExtend(UInt64((insn >> 15) & 0x7F), bits: 7)
+            let rt2 = Int((insn >> 10) & 0x1F)
+            let rn = Int((insn >> 5) & 0x1F)
+            let rt = Int(insn & 0x1F)
+            let scale: Int64 = (opc == 2) ? 16 : (opc == 1 ? 8 : 4)
+            let offset = imm7 * scale
+            let base = readReg(rn, is64: true, spFor31: true)
+            let addr = (mode == 1) ? base : UInt64(bitPattern: Int64(bitPattern: base) &+ offset)
+
+            if isLoad {
+                v[rt] = readVec(at: addr, size: Int(scale))
+                v[rt2] = readVec(at: addr &+ UInt64(scale), size: Int(scale))
+            } else {
+                writeVec(v[rt], at: addr, size: Int(scale))
+                writeVec(v[rt2], at: addr &+ UInt64(scale), size: Int(scale))
+            }
+            if mode == 1 || mode == 3 {
+                writeReg(rn, value: UInt64(bitPattern: Int64(bitPattern: base) &+ offset), is64: true, spFor31: true)
+            }
+            pc &+= 4
+            return true
+        }
+
+        // LDR / STR SIMD/FP (unsigned scaled offset & unscaled)
+        if (insn & 0x3F00_0000) == 0x3D00_0000 || (insn & 0x3F20_0000) == 0x3C00_0000 {
             let sizeBits = Int((insn >> 30) & 0x3)
             let opc = (insn >> 22) & 0x3
+            let isLoad = (opc & 1) != 0
+            let is128 = (sizeBits == 0) && ((opc & 2) != 0)
+            let byteSize = is128 ? 16 : (1 << sizeBits)
+            let rn = Int((insn >> 5) & 0x1F)
+            let rt = Int(insn & 0x1F)
+            let base = readReg(rn, is64: true, spFor31: true)
+            let addr: UInt64
+            if (insn & 0x0100_0000) != 0 {
+                let imm12 = UInt64((insn >> 10) & 0xFFF) * UInt64(byteSize)
+                addr = base &+ imm12
+            } else {
+                let imm9 = signExtend(UInt64((insn >> 12) & 0x1FF), bits: 9)
+                let mode = (insn >> 10) & 0x3
+                addr = (mode == 1) ? base : UInt64(bitPattern: Int64(bitPattern: base) &+ imm9)
+                if mode == 1 || mode == 3 {
+                    writeReg(rn, value: UInt64(bitPattern: Int64(bitPattern: base) &+ imm9), is64: true, spFor31: true)
+                }
+            }
+            if isLoad {
+                v[rt] = readVec(at: addr, size: byteSize)
+            } else {
+                writeVec(v[rt], at: addr, size: byteSize)
+            }
+            pc &+= 4
+            return true
+        }
+
+        // LDR / STR GPR (unsigned scaled offset, including PRFM as NOP)
+        if (insn & 0x3F00_0000) == 0x3900_0000 {
+            let sizeBits = Int((insn >> 30) & 0x3)
+            let opc = (insn >> 22) & 0x3
+            if sizeBits == 3 && opc == 2 {
+                pc &+= 4 // PRFM
+                return true
+            }
             let imm12 = UInt64((insn >> 10) & 0xFFF) << sizeBits
             let rn = Int((insn >> 5) & 0x1F)
             let rt = Int(insn & 0x1F)
@@ -590,8 +905,24 @@ public final class ARM64Emulator {
             return true
         }
 
-        // LDR / STR (unscaled / pre-index / post-index)
-        if (insn & 0x3B20_0000) == 0x3800_0000 {
+        // LDR / STR GPR (register offset)
+        if (insn & 0x3F20_0C00) == 0x3820_0800 {
+            let sizeBits = Int((insn >> 30) & 0x3)
+            let opc = (insn >> 22) & 0x3
+            let rm = Int((insn >> 16) & 0x1F)
+            let option = (insn >> 13) & 0x7
+            let scaled = (insn & 0x0000_1000) != 0
+            let rn = Int((insn >> 5) & 0x1F)
+            let rt = Int(insn & 0x1F)
+            let base = readReg(rn, is64: true, spFor31: true)
+            let idx = extendReg(readReg(rm, is64: true), option: option, shift: scaled ? sizeBits : 0, is64: true)
+            performMemAccess(addr: base &+ idx, rt: rt, sizeBits: sizeBits, opc: opc)
+            pc &+= 4
+            return true
+        }
+
+        // LDR / STR GPR (unscaled / pre-index / post-index)
+        if (insn & 0x3F20_0000) == 0x3800_0000 {
             let sizeBits = Int((insn >> 30) & 0x3)
             let opc = (insn >> 22) & 0x3
             let imm9 = signExtend(UInt64((insn >> 12) & 0x1FF), bits: 9)
@@ -623,8 +954,44 @@ public final class ARM64Emulator {
             return true
         }
 
+        // Common SIMD zeroing (MOVI Vd.2D/4S, #0 or EOR Vd.16B, Vd, Vd)
+        if (insn & 0xBF00_0000) == 0x0F00_0000 || (insn & 0xBFE0_FC00) == 0x2E20_1C00 {
+            let rd = Int(insn & 0x1F)
+            v[rd] = (0, 0)
+            pc &+= 4
+            return true
+        }
+
+        // DUP Vd.2D, Xn (used by Clang for zeroing / struct copy with XZR)
+        if (insn & 0xFFFF_FC00) == 0x4E08_0C00 {
+            let rn = Int((insn >> 5) & 0x1F)
+            let rd = Int(insn & 0x1F)
+            let val = readReg(rn, is64: true)
+            v[rd] = (val, val)
+            pc &+= 4
+            return true
+        }
+
         onWarning?(String(format: "Unsupported AArch64 instruction 0x%08X at pc=0x%llX", insn, pc))
         return false
+    }
+
+    private func readVec(at addr: UInt64, size: Int) -> (UInt64, UInt64) {
+        switch size {
+        case 4: return (UInt64(memory.readUInt32(at: addr)), 0)
+        case 8: return (memory.readUInt64(at: addr), 0)
+        default: return (memory.readUInt64(at: addr), memory.readUInt64(at: addr &+ 8))
+        }
+    }
+
+    private func writeVec(_ vec: (UInt64, UInt64), at addr: UInt64, size: Int) {
+        switch size {
+        case 4: memory.writeUInt32(at: addr, value: UInt32(truncatingIfNeeded: vec.0))
+        case 8: memory.writeUInt64(at: addr, value: vec.0)
+        default:
+            memory.writeUInt64(at: addr, value: vec.0)
+            memory.writeUInt64(at: addr &+ 8, value: vec.1)
+        }
     }
 
     private func applyShift(_ value: UInt64, type: UInt32, amount: Int, is64: Bool) -> UInt64 {
@@ -649,7 +1016,6 @@ public final class ARM64Emulator {
 
     private func performMemAccess(addr: UInt64, rt: Int, sizeBits: Int, opc: UInt32) {
         if opc == 0 {
-            // Store
             let val = readReg(rt, is64: true)
             switch sizeBits {
             case 0: memory.writeUInt8(at: addr, value: UInt8(val & 0xFF))
@@ -658,7 +1024,6 @@ public final class ARM64Emulator {
             default: memory.writeUInt64(at: addr, value: val)
             }
         } else {
-            // Load (unsigned or signed)
             let isSigned = (opc >= 2)
             let is64 = (sizeBits == 3) || (opc == 2)
             switch sizeBits {
