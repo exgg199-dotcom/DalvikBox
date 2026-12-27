@@ -102,6 +102,7 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
     public var logs: [LogEntry] = []
     public var isFinished: Bool = false
     public var unimplementedCalls: Set<String> = []
+    public weak var nativeRuntime: NativeRuntimeManager?
     public var onStateChanged: (() -> Void)?
     public var onLayoutResRequested: ((Int32) -> AndroidViewNode?)?
 
@@ -306,6 +307,12 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
             switch methodName {
             case "currentTimeMillis":
                 return .long(Int64(Date().timeIntervalSince1970 * 1000))
+            case "load", "loadLibrary":
+                if let libPath = arguments.first?.asString {
+                    log(level: .info, tag: "System", message: "System.\(methodName)(\"\(libPath)\")")
+                    _ = nativeRuntime?.loadLibrary(named: libPath)
+                }
+                return .void
             default:
                 return nil
             }

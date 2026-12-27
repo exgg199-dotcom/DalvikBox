@@ -78,6 +78,7 @@ public final class APKRuntime: @unchecked Sendable {
     public let package: APKPackage
     public let vm: DalvikVM
     public let bridge: AndroidRuntimeBridge
+    public let nativeRuntime: NativeRuntimeManager
     public let jitStatus: JITStatus
     public private(set) var activityObject: DalvikObject?
 
@@ -88,12 +89,20 @@ public final class APKRuntime: @unchecked Sendable {
         self.bridge.packageName = package.manifest.packageName
         self.bridge.resources = package.resources
 
+        self.nativeRuntime = NativeRuntimeManager(bridge: self.bridge, archive: package.archive)
+        self.bridge.nativeRuntime = self.nativeRuntime
+
         let probedJIT = ARM64JITEngine.probeStatus()
         self.jitStatus = probedJIT
         let engine: ARM64JITEngine? = probedJIT.isActive
             ? ARM64JITEngine(allowNativeEmit: probedJIT.isNativeEmitAllowed)
             : nil
-        self.vm = DalvikVM(dexFiles: package.dexFiles, hostBridge: self.bridge, jitEngine: engine)
+        self.vm = DalvikVM(
+            dexFiles: package.dexFiles,
+            hostBridge: self.bridge,
+            jitEngine: engine,
+            nativeRuntime: self.nativeRuntime
+        )
         if probedJIT.isActive {
             self.vm.maxInstructionsPerInvocation = 5_000_000
             self.bridge.log(level: .info, tag: "JIT", message: "StikDebug JIT etkin (\(probedJIT.detail))")
@@ -115,13 +124,20 @@ public final class APKRuntime: @unchecked Sendable {
             "Package: \(package.manifest.packageName) v\(package.manifest.versionName) (\(package.manifest.versionCode))",
             "Launcher: \(package.manifest.launcherActivity ?? "none")",
             "DEX: \(package.dexFiles.count) file(s), \(package.totalClassCount) classes",
-            "Native .so libs: \(package.nativeLibraries.count)",
+            "Native .so libs: \(package.nativeLibraries.count) (loaded ELF64: \(nativeRuntime.loadedModules.count))",
+            "ARM64 HLE insns: \(nativeRuntime.emulator.executedInstructions), JNI natives: \(nativeRuntime.registeredNatives.count)",
             "JIT Mode: \(jitStatus.modeLabel) (\(jitStatus.detail))",
-            "Executed instructions: \(vm.executedInstructionCount)",
+            "Executed Dalvik instructions: \(vm.executedInstructionCount)",
             "JIT compiled methods: \(vm.jitEngine?.compiledMethodCount ?? 0) (invocations: \(vm.jitEngine?.jitInvocationCount ?? 0))"
         ]
+        if !nativeRuntime.missingNativeSymbols.isEmpty {
+            lines.append("Missing Bionic/NDK symbols (\(nativeRuntime.missingNativeSymbols.count)):")
+            for sym in nativeRuntime.missingNativeSymbols.sorted() {
+                lines.append("  - \(sym)")
+            }
+        }
         if !bridge.unimplementedCalls.isEmpty {
-            lines.append("Unimplemented APIs (\(bridge.unimplementedCalls.count)):")
+            lines.append("Unimplemented Java/Android APIs (\(bridge.unimplementedCalls.count)):")
             for api in bridge.unimplementedCalls.sorted() {
                 lines.append("  - \(api)")
             }

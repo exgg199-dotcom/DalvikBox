@@ -45,6 +45,17 @@ struct APKInspectorView: View {
                         }
                     }
 
+                    if !pkg.nativeLibraries.isEmpty {
+                        Section("Yerel ELF64 Kütüphaneleri (.so · \(pkg.nativeLibraries.count))") {
+                            ForEach(pkg.nativeLibraries, id: \.self) { libPath in
+                                NavigationLink(libPath) {
+                                    ELFInspectorDetailView(pkg: pkg, libPath: libPath)
+                                }
+                                .font(.caption.monospaced())
+                            }
+                        }
+                    }
+
                     Section("DEX Sınıfları & Dalvik Bytecode") {
                         ForEach(Array(pkg.dexFiles.enumerated()), id: \.offset) { dexIndex, dex in
                             NavigationLink("classes\(dexIndex == 0 ? "" : "\(dexIndex + 1)").dex — \(dex.classes.count) sınıf (v\(dex.version))") {
@@ -153,5 +164,81 @@ private struct DEXClassDetailView: View {
             }
         }
         .navigationTitle(classDef.displayName.components(separatedBy: ".").last ?? classDef.displayName)
+    }
+}
+
+private struct ELFInspectorDetailView: View {
+    let pkg: APKPackage
+    let libPath: String
+    @State private var image: ELF64Image?
+    @State private var errorText: String?
+
+    var body: some View {
+        List {
+            if let image {
+                Section("ELF Özeti") {
+                    LabeledContent("Mimari", value: image.architectureName)
+                    LabeledContent("Dosya Boyutu", value: ByteCountFormatter.string(fromByteCount: Int64(image.fileSize), countStyle: .file))
+                    LabeledContent("Relokasyon", value: "\(image.relocations.count + image.relrRelocations.count)")
+                    LabeledContent("Dışa Aktarım", value: "\(image.exportedSymbols.count)")
+                    LabeledContent("İçe Aktarım", value: "\(image.importedSymbolNames.count)")
+                }
+
+                Section("iOS 16 KiB Sayfa Planı") {
+                    LabeledContent("Toplam 16 KiB Sayfa", value: "\(image.pageReport16K.totalMapped16KPages)")
+                    LabeledContent("Min Segment Hizası", value: "\(image.pageReport16K.minSegmentAlign) bayt")
+                    HStack {
+                        Text("RWX Çakışması")
+                        Spacer()
+                        Text(image.pageReport16K.is16KClean ? "Temiz (0)" : "\(image.pageReport16K.conflictingRWXPages) sayfa")
+                            .foregroundStyle(image.pageReport16K.is16KClean ? .green : .orange)
+                            .fontWeight(.semibold)
+                    }
+                }
+
+                if !image.neededLibraries.isEmpty {
+                    Section("DT_NEEDED Bağımlılıkları (\(image.neededLibraries.count))") {
+                        ForEach(image.neededLibraries, id: \.self) { dep in
+                            Text(dep)
+                                .font(.caption.monospaced())
+                        }
+                    }
+                }
+
+                if !image.jniExportedSymbols.isEmpty {
+                    Section("JNI Sembolleri (\(image.jniExportedSymbols.count))") {
+                        ForEach(image.jniExportedSymbols.prefix(100)) { sym in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(sym.name)
+                                    .font(.caption.monospaced())
+                                Text(String(format: "vaddr: 0x%llX", sym.value))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            } else if let errorText {
+                Text(errorText)
+                    .foregroundStyle(.red)
+            } else {
+                ProgressView("ELF64 analiz ediliyor...")
+            }
+        }
+        .navigationTitle(libPath.components(separatedBy: "/").last ?? libPath)
+        .task {
+            let loaded: Result<ELF64Image, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    let data = try pkg.archive.extract(libPath, verifyCRC: false)
+                    return .success(try ELF64Image(path: libPath, data: data))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            switch loaded {
+            case .success(let img): image = img
+            case .failure(let err): errorText = err.localizedDescription
+            }
+        }
     }
 }

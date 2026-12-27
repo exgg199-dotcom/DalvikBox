@@ -138,6 +138,7 @@ public final class DalvikVM {
     public let dexFiles: [DEXFile]
     public weak var hostBridge: DalvikHostBridge?
     public var jitEngine: ARM64JITEngine?
+    public var nativeRuntime: NativeRuntimeManager?
     public var maxInstructionsPerInvocation: Int = 250_000
     public private(set) var executedInstructionCount: Int = 0
 
@@ -146,10 +147,16 @@ public final class DalvikVM {
     private var classLookup: [String: (DEXFile, DEXClassDef)] = [:]
     private var codeItemCache: [String: DEXCodeItem] = [:]
 
-    public init(dexFiles: [DEXFile], hostBridge: DalvikHostBridge? = nil, jitEngine: ARM64JITEngine? = nil) {
+    public init(
+        dexFiles: [DEXFile],
+        hostBridge: DalvikHostBridge? = nil,
+        jitEngine: ARM64JITEngine? = nil,
+        nativeRuntime: NativeRuntimeManager? = nil
+    ) {
         self.dexFiles = dexFiles
         self.hostBridge = hostBridge
         self.jitEngine = jitEngine
+        self.nativeRuntime = nativeRuntime
         for dex in dexFiles {
             for cls in dex.classes {
                 classLookup[cls.className] = (dex, cls)
@@ -197,11 +204,31 @@ public final class DalvikVM {
                     if match.hasCode {
                         return try executeMethod(match, in: dex, arguments: arguments)
                     }
+                    if match.isNative, let native = nativeRuntime,
+                       let nativeResult = native.invokeNative(
+                           className: clsDesc,
+                           methodName: methodName,
+                           descriptor: match.method.descriptor,
+                           arguments: arguments
+                       ) {
+                        return nativeResult
+                    }
                 }
                 currentClass = cls.superclassName
             } else {
                 break
             }
+        }
+
+        // Also check dynamically registered JNI natives by exact descriptor.
+        if let native = nativeRuntime,
+           let nativeResult = native.invokeNative(
+               className: startClass,
+               methodName: methodName,
+               descriptor: descriptor ?? "()V",
+               arguments: arguments
+           ) {
+            return nativeResult
         }
 
         // Delegate to Android/Java host bridge for framework and stdlib classes.

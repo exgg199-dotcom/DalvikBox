@@ -97,4 +97,120 @@ final class DalvikCoreTests: XCTestCase {
         XCTAssertTrue(report.contains("JIT Mode:"))
         XCTAssertTrue(report.contains("Logcat"))
     }
+
+    func testARM64EmulatorAndELF64NativeJNIExecution() throws {
+        // Synthesize a minimal spec-compliant 64-bit AArch64 ELF shared library exporting:
+        //   - JNI_OnLoad (returns 0x00010006 = JNI_VERSION_1_6)
+        //   - Java_com_dalvikbox_NativeMath_add (adds X2 + X3 using STP/ADD/LDP/RET)
+        let elfData = buildMinimalAArch64ELF()
+        let image = try ELF64Image(path: "lib/arm64-v8a/libtestmath.so", data: elfData)
+
+        XCTAssertTrue(image.isAArch64)
+        XCTAssertEqual(image.neededLibraries, ["liblog.so"])
+        XCTAssertTrue(image.jniExportedSymbols.contains(where: { $0.name == "JNI_OnLoad" }))
+        XCTAssertTrue(image.jniExportedSymbols.contains(where: { $0.name == "Java_com_dalvikbox_NativeMath_add" }))
+
+        let bridge = AndroidRuntimeBridge()
+        let nativeMgr = NativeRuntimeManager(bridge: bridge)
+        let loaded = try XCTUnwrap(nativeMgr.loadELFImage(image, shortName: "libtestmath.so"))
+        XCTAssertEqual(loaded.exports.count, 2)
+        XCTAssertTrue(bridge.logs.contains(where: { $0.tag == "JNI" && $0.message.contains("returned 0x10006") }))
+
+        // Invoke native ARM64 JNI method: Java_com_dalvikbox_NativeMath_add(env, cls, 19, 23) == 42
+        let res = nativeMgr.invokeNative(
+            className: "Lcom/dalvikbox/NativeMath;",
+            methodName: "add",
+            descriptor: "(II)I",
+            arguments: [.null, .int(19), .int(23)]
+        )
+        XCTAssertEqual(res?.asInt, 42)
+        XCTAssertGreaterThan(nativeMgr.emulator.executedInstructions, 5)
+    }
+
+    private func buildMinimalAArch64ELF() -> Data {
+        // Layout (single PT_LOAD covering [0 ..< 0x400]):
+        // 0x000: ELF64 header (64 bytes)
+        // 0x040: Phdr 0 PT_LOAD (56 bytes)
+        // 0x078: Phdr 1 PT_DYNAMIC (56 bytes)
+        // 0x100: .dynstr ("", "liblog.so", "JNI_OnLoad", "Java_com_dalvikbox_NativeMath_add")
+        // 0x180: .dynsym (3 x 24 bytes: null, JNI_OnLoad@0x280, Java_com_dalvikbox_NativeMath_add@0x2A0)
+        // 0x200: .dynamic (DT_NEEDED, DT_STRTAB, DT_STRSZ, DT_SYMTAB, DT_SYMENT, DT_HASH, DT_NULL)
+        // 0x270: .hash (nbucket=1, nchain=3, ...)
+        // 0x280: JNI_OnLoad code (MOVZ W0, #6; MOVK W0, #1, LSL #16; RET)
+        // 0x2A0: Java_com_dalvikbox_NativeMath_add code (STP X29,X30,[SP,#-16]!; ADD W0,W2,W3; LDP X29,X30,[SP],#16; RET)
+        var bytes = [UInt8](repeating: 0, count: 0x300)
+        func put16(_ off: Int, _ v: UInt16) {
+            bytes[off] = UInt8(v & 0xFF); bytes[off + 1] = UInt8((v >> 8) & 0xFF)
+        }
+        func put32(_ off: Int, _ v: UInt32) {
+            for i in 0..<4 { bytes[off + i] = UInt8((v >> (i * 8)) & 0xFF) }
+        }
+        func put64(_ off: Int, _ v: UInt64) {
+            for i in 0..<8 { bytes[off + i] = UInt8((v >> (i * 8)) & 0xFF) }
+        }
+
+        // ELF header
+        bytes[0] = 0x7F; bytes[1] = 0x45; bytes[2] = 0x4C; bytes[3] = 0x46
+        bytes[4] = 2; bytes[5] = 1; bytes[6] = 1 // ELF64, little-endian, version 1
+        put16(16, 3)   // ET_DYN
+        put16(18, 183) // EM_AARCH64
+        put32(20, 1)
+        put64(32, 0x40) // e_phoff
+        put16(52, 64)   // e_ehsize
+        put16(54, 56)   // e_phentsize
+        put16(56, 2)    // e_phnum
+
+        // Phdr 0: PT_LOAD (RX)
+        put32(0x40, 1); put32(0x44, 5)
+        put64(0x48, 0); put64(0x50, 0); put64(0x58, 0)
+        put64(0x60, 0x300); put64(0x68, 0x300); put64(0x70, 0x4000)
+
+        // Phdr 1: PT_DYNAMIC
+        put32(0x78, 2); put32(0x7C, 6)
+        put64(0x80, 0x200); put64(0x88, 0x200); put64(0x90, 0x200)
+        put64(0x98, 0x70); put64(0xA0, 0x70); put64(0xA8, 8)
+
+        // .dynstr at 0x100
+        let dynstr: [UInt8] = Array("\0liblog.so\0JNI_OnLoad\0Java_com_dalvikbox_NativeMath_add\0".utf8)
+        for (i, b) in dynstr.enumerated() { bytes[0x100 + i] = b }
+        // Offsets: liblog.so=1, JNI_OnLoad=11, Java_...=22
+
+        // .dynsym at 0x180
+        // sym 1: JNI_OnLoad at 0x280
+        put32(0x180 + 24, 11); bytes[0x180 + 24 + 4] = 0x12; put16(0x180 + 24 + 6, 1); put64(0x180 + 24 + 8, 0x280)
+        // sym 2: Java_com_dalvikbox_NativeMath_add at 0x2A0
+        put32(0x180 + 48, 22); bytes[0x180 + 48 + 4] = 0x12; put16(0x180 + 48 + 6, 1); put64(0x180 + 48 + 8, 0x2A0)
+
+        // .dynamic at 0x200
+        let dynEntries: [(UInt64, UInt64)] = [
+            (1, 1),                      // DT_NEEDED = "liblog.so"
+            (5, 0x100),                  // DT_STRTAB
+            (10, UInt64(dynstr.count)),  // DT_STRSZ
+            (6, 0x180),                  // DT_SYMTAB
+            (11, 24),                    // DT_SYMENT
+            (4, 0x270),                  // DT_HASH
+            (0, 0)                       // DT_NULL
+        ]
+        for (idx, (tag, val)) in dynEntries.enumerated() {
+            put64(0x200 + idx * 16, tag)
+            put64(0x200 + idx * 16 + 8, val)
+        }
+
+        // .hash at 0x270: nbucket=1, nchain=3
+        put32(0x270, 1); put32(0x274, 3)
+
+        // JNI_OnLoad at 0x280: MOVZ W0, #6; MOVK W0, #1, LSL #16; RET
+        put32(0x280, 0x5280_00C0)
+        put32(0x284, 0x72A0_0020)
+        put32(0x288, 0xD65F_03C0)
+
+        // Java_com_dalvikbox_NativeMath_add at 0x2A0:
+        // STP X29, X30, [SP, #-16]! ; ADD W0, W2, W3 ; LDP X29, X30, [SP], #16 ; RET
+        put32(0x2A0, 0xA9BF_7BFD)
+        put32(0x2A4, 0x0B03_0040)
+        put32(0x2A8, 0xA8C1_7BFD)
+        put32(0x2AC, 0xD65F_03C0)
+
+        return Data(bytes)
+    }
 }
