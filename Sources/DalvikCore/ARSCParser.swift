@@ -1,7 +1,7 @@
 import Foundation
 
 /// Clean-room parser for Android's compiled `resources.arsc` table.
-/// Extracts global strings and resource ID -> string mappings for manifest/UI resolution.
+/// Uses shared zero-copy `ByteStorage` so even multi-megabyte resource tables parse quickly.
 public struct ARSCResourceTable: Sendable {
     public let globalStrings: [String]
     public let stringResources: [UInt32: String]
@@ -23,7 +23,8 @@ public enum ARSCParser {
     private static let resTableTypeType: UInt16 = 0x0201
 
     public static func parse(data: Data) throws -> ARSCResourceTable {
-        var reader = BinaryReader(data: data)
+        let storage = ByteStorage(data: data)
+        var reader = BinaryReader(storage: storage)
         let chunkType = try reader.readUInt16()
         let headerSize = Int(try reader.readUInt16())
         let chunkSize = Int(try reader.readUInt32())
@@ -31,7 +32,7 @@ public enum ARSCParser {
             throw DalvikError.invalidARSC(String(format: "Unexpected root chunk type 0x%04X", chunkType))
         }
 
-        let endOffset = min(chunkSize, data.count)
+        let endOffset = min(chunkSize, storage.count)
         try reader.seek(to: headerSize)
 
         var globalStrings: [String] = []
@@ -47,7 +48,7 @@ public enum ARSCParser {
             switch type {
             case resStringPoolType:
                 globalStrings = try AXMLParser.parseStringPool(
-                    data: data,
+                    storage: storage,
                     chunkStart: chunkStart,
                     headerSize: subHeaderSize,
                     chunkSize: size
@@ -55,7 +56,7 @@ public enum ARSCParser {
 
             case resTablePackageType:
                 try parsePackageChunk(
-                    data: data,
+                    storage: storage,
                     chunkStart: chunkStart,
                     headerSize: subHeaderSize,
                     chunkSize: size,
@@ -74,14 +75,14 @@ public enum ARSCParser {
     }
 
     private static func parsePackageChunk(
-        data: Data,
+        storage: ByteStorage,
         chunkStart: Int,
         headerSize: Int,
         chunkSize: Int,
         globalStrings: [String],
         into outResources: inout [UInt32: String]
     ) throws {
-        var reader = BinaryReader(data: data, offset: chunkStart + 8)
+        var reader = BinaryReader(storage: storage, offset: chunkStart + 8)
         let packageId = try reader.readUInt32()
         let endOffset = chunkStart + chunkSize
         try reader.seek(to: chunkStart + headerSize)
@@ -96,14 +97,14 @@ public enum ARSCParser {
             if type == resTableTypeType {
                 try reader.seek(to: subStart + 8)
                 let typeId = UInt32(try reader.readUInt8())
-                _ = try reader.readUInt8()  // res0
-                _ = try reader.readUInt16() // res1
+                _ = try reader.readUInt8()
+                _ = try reader.readUInt16()
                 let entryCount = Int(try reader.readUInt32())
                 let entriesStart = Int(try reader.readUInt32())
 
                 let offsetsStart = subStart + subHeaderSize
                 let entriesBase = subStart + entriesStart
-                guard offsetsStart + entryCount * 4 <= subStart + size else {
+                guard entryCount >= 0 && offsetsStart + entryCount * 4 <= subStart + size else {
                     try reader.seek(to: subStart + size)
                     continue
                 }
@@ -118,16 +119,16 @@ public enum ARSCParser {
                     try reader.seek(to: entryOffset)
                     let entrySize = Int(try reader.readUInt16())
                     let flags = try reader.readUInt16()
-                    _ = try reader.readUInt32() // key string index
+                    _ = try reader.readUInt32()
 
                     let isComplex = (flags & 0x0001) != 0
                     if !isComplex && entryOffset + entrySize + 8 <= subStart + size {
                         try reader.seek(to: entryOffset + entrySize)
-                        _ = try reader.readUInt16() // value size
-                        _ = try reader.readUInt8()  // res0
+                        _ = try reader.readUInt16()
+                        _ = try reader.readUInt8()
                         let valueType = try reader.readUInt8()
                         let valueData = try reader.readUInt32()
-                        if valueType == 0x03 { // TYPE_STRING
+                        if valueType == 0x03 {
                             let idx = Int(valueData)
                             if idx >= 0 && idx < globalStrings.count {
                                 let resId = (packageId << 24) | (typeId << 16) | UInt32(entryIdx)

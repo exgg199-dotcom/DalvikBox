@@ -16,6 +16,7 @@ public struct APKEntry: Identifiable, Hashable, Sendable {
 }
 
 /// Clean-room PKZIP reader tailored for Android `.apk` packages.
+/// Slices only the EOCD, Central Directory, and requested entry ranges without copying the entire archive.
 public struct APKArchive: Sendable {
     private static let eocdSignature: UInt32 = 0x0605_4B50
     private static let centralDirSignature: UInt32 = 0x0201_4B50
@@ -27,48 +28,58 @@ public struct APKArchive: Sendable {
 
     public init(data: Data) throws {
         self.rawData = data
-        let bytes = Array(data)
-        guard bytes.count >= 22 else {
+        let totalCount = data.count
+        guard totalCount >= 22 else {
             throw DalvikError.invalidArchive("File is smaller than minimum ZIP EOCD size (22 bytes)")
         }
 
-        // Locate End of Central Directory (EOCD) scanning backwards up to 65,557 bytes.
-        let minOffset = max(0, bytes.count - 65_557)
-        var eocdOffset: Int?
-        var cursor = bytes.count - 22
-        while cursor >= minOffset {
-            let sig = UInt32(bytes[cursor])
-                | (UInt32(bytes[cursor + 1]) << 8)
-                | (UInt32(bytes[cursor + 2]) << 16)
-                | (UInt32(bytes[cursor + 3]) << 24)
+        // Scan only the final <=65,557 bytes for the End of Central Directory (EOCD) record.
+        let tailStart = max(0, totalCount - 65_557)
+        let tailBytes = Array(data.subdata(in: tailStart..<totalCount))
+
+        var eocdTailOffset: Int?
+        var cursor = tailBytes.count - 22
+        while cursor >= 0 {
+            let sig = UInt32(tailBytes[cursor])
+                | (UInt32(tailBytes[cursor + 1]) << 8)
+                | (UInt32(tailBytes[cursor + 2]) << 16)
+                | (UInt32(tailBytes[cursor + 3]) << 24)
             if sig == Self.eocdSignature {
-                eocdOffset = cursor
+                eocdTailOffset = cursor
                 break
             }
             cursor -= 1
         }
 
-        guard let foundEOCD = eocdOffset else {
+        guard let foundTailEOCD = eocdTailOffset else {
             throw DalvikError.invalidArchive("End of Central Directory (EOCD) signature not found")
         }
 
-        var reader = BinaryReader(bytes: bytes, offset: foundEOCD + 4)
-        _ = try reader.readUInt16() // disk number
-        _ = try reader.readUInt16() // disk with central directory
-        _ = try reader.readUInt16() // entries on this disk
-        let totalEntries = Int(try reader.readUInt16())
-        _ = try reader.readUInt32() // central directory size
-        let centralDirOffset = Int(try reader.readUInt32())
+        var eocdReader = BinaryReader(bytes: tailBytes, offset: foundTailEOCD + 4)
+        _ = try eocdReader.readUInt16() // disk number
+        _ = try eocdReader.readUInt16() // disk with central directory
+        _ = try eocdReader.readUInt16() // entries on this disk
+        let totalEntriesField = Int(try eocdReader.readUInt16())
+        let centralDirSize = Int(try eocdReader.readUInt32())
+        let centralDirOffset = Int(try eocdReader.readUInt32())
 
-        try reader.seek(to: centralDirOffset)
+        guard centralDirOffset >= 0 && centralDirOffset <= totalCount else {
+            throw DalvikError.invalidArchive("Central Directory offset out of bounds (\(centralDirOffset))")
+        }
+
+        let cdEnd = min(totalCount, centralDirOffset + centralDirSize)
+        var reader = BinaryReader(data: data.subdata(in: centralDirOffset..<cdEnd))
+
         var parsedEntries: [APKEntry] = []
-        parsedEntries.reserveCapacity(totalEntries)
+        if totalEntriesField < 0xFFFF {
+            parsedEntries.reserveCapacity(totalEntriesField)
+        }
         var map: [String: APKEntry] = [:]
 
-        for _ in 0..<totalEntries {
+        while reader.remaining >= 46 {
             let sig = try reader.readUInt32()
             guard sig == Self.centralDirSignature else {
-                throw DalvikError.invalidArchive("Invalid Central Directory header signature")
+                break
             }
             _ = try reader.readUInt16() // version made by
             _ = try reader.readUInt16() // version needed
@@ -111,7 +122,7 @@ public struct APKArchive: Sendable {
         entryMap[path] != nil
     }
 
-    /// Extracts and optionally CRC-verifies an entry from the APK archive.
+    /// Extracts and optionally CRC-verifies an entry from the APK archive without copying the full archive.
     public func extract(_ path: String, verifyCRC: Bool = true) throws -> Data {
         guard let entry = entryMap[path] else {
             throw DalvikError.invalidArchive("Entry not found in APK: \(path)")
@@ -120,17 +131,26 @@ public struct APKArchive: Sendable {
     }
 
     public func extract(_ entry: APKEntry, verifyCRC: Bool = true) throws -> Data {
-        var reader = BinaryReader(data: rawData, offset: Int(entry.localHeaderOffset))
-        let sig = try reader.readUInt32()
+        let localStart = Int(entry.localHeaderOffset)
+        guard localStart >= 0 && localStart + 30 <= rawData.count else {
+            throw DalvikError.invalidArchive("Local file header out of bounds for \(entry.path)")
+        }
+        var headerReader = BinaryReader(data: rawData.subdata(in: localStart..<(localStart + 30)))
+        let sig = try headerReader.readUInt32()
         guard sig == Self.localHeaderSignature else {
             throw DalvikError.invalidArchive("Invalid local file header for \(entry.path)")
         }
-        try reader.skip(22) // version..uncompressedSize
-        let nameLen = Int(try reader.readUInt16())
-        let extraLen = Int(try reader.readUInt16())
-        try reader.skip(nameLen + extraLen)
+        try headerReader.skip(22)
+        let nameLen = Int(try headerReader.readUInt16())
+        let extraLen = Int(try headerReader.readUInt16())
 
-        let rawPayload = try reader.readData(Int(entry.compressedSize))
+        let payloadStart = localStart + 30 + nameLen + extraLen
+        let payloadEnd = payloadStart + Int(entry.compressedSize)
+        guard payloadStart >= 0 && payloadEnd <= rawData.count else {
+            throw DalvikError.invalidArchive("Compressed payload out of bounds for \(entry.path)")
+        }
+
+        let rawPayload = rawData.subdata(in: payloadStart..<payloadEnd)
         let output: Data
         switch entry.compressionMethod {
         case 0:
@@ -155,7 +175,11 @@ public struct APKArchive: Sendable {
         entries
             .map(\.path)
             .filter { $0.hasPrefix("classes") && $0.hasSuffix(".dex") && !$0.contains("/") }
-            .sorted()
+            .sorted { lhs, rhs in
+                if lhs == "classes.dex" { return true }
+                if rhs == "classes.dex" { return false }
+                return lhs.localizedStandardCompare(rhs) == .orderedAscending
+            }
     }
 
     /// Returns any native Linux ELF shared libraries bundled in `lib/`.
@@ -163,6 +187,14 @@ public struct APKArchive: Sendable {
         entries
             .map(\.path)
             .filter { $0.hasPrefix("lib/") && $0.hasSuffix(".so") }
+            .sorted()
+    }
+
+    /// Returns compiled layout XML entry paths under `res/layout/`.
+    public var layoutXMLPaths: [String] {
+        entries
+            .map(\.path)
+            .filter { $0.hasPrefix("res/layout") && $0.hasSuffix(".xml") }
             .sorted()
     }
 }

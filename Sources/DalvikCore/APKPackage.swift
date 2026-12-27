@@ -9,6 +9,7 @@ public struct APKPackage: Sendable {
     public let manifest: APKManifest
     public let dexFiles: [DEXFile]
     public let nativeLibraries: [String]
+    public let layoutXMLPaths: [String]
 
     public var totalClassCount: Int {
         dexFiles.reduce(0) { $0 + $1.classes.count }
@@ -22,21 +23,40 @@ public struct APKPackage: Sendable {
         !nativeLibraries.isEmpty
     }
 
-    public static func load(data: Data, fileName: String) throws -> APKPackage {
+    public static func load(
+        data: Data,
+        fileName: String,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) throws -> APKPackage {
+        progress?("APK arşivi açılıyor...")
         let archive = try APKArchive(data: data)
 
         var resources: ARSCResourceTable?
         if archive.contains("resources.arsc") {
-            let arscData = try archive.extract("resources.arsc", verifyCRC: false)
-            resources = try? ARSCParser.parse(data: arscData)
+            progress?("Kaynaklar (resources.arsc) okunuyor...")
+            if let arscData = try? archive.extract("resources.arsc", verifyCRC: false),
+               arscData.count <= 32 * 1024 * 1024 {
+                resources = try? ARSCParser.parse(data: arscData)
+            }
         }
 
+        progress?("AndroidManifest.xml çözümleniyor...")
         let manifestData = try archive.extract("AndroidManifest.xml", verifyCRC: false)
         let manifest = try AXMLParser.parseManifest(data: manifestData, resources: resources)
 
+        let dexPaths = archive.dexEntryPaths
         var dexList: [DEXFile] = []
-        for dexPath in archive.dexEntryPaths {
-            let dexData = try archive.extract(dexPath, verifyCRC: false)
+        dexList.reserveCapacity(dexPaths.count)
+        for (idx, dexPath) in dexPaths.enumerated() {
+            progress?("DEX yükleniyor (\(idx + 1)/\(dexPaths.count)): \(dexPath)")
+            if let dexData = try? archive.extract(dexPath, verifyCRC: false),
+               let parsed = try? DEXFile(data: dexData) {
+                dexList.append(parsed)
+            }
+        }
+
+        if dexList.isEmpty && !dexPaths.isEmpty {
+            let dexData = try archive.extract(dexPaths[0], verifyCRC: false)
             dexList.append(try DEXFile(data: dexData))
         }
 
@@ -47,13 +67,14 @@ public struct APKPackage: Sendable {
             resources: resources,
             manifest: manifest,
             dexFiles: dexList,
-            nativeLibraries: archive.nativeLibraryPaths
+            nativeLibraries: archive.nativeLibraryPaths,
+            layoutXMLPaths: archive.layoutXMLPaths
         )
     }
 }
 
 /// Manages executing an `APKPackage` inside an isolated `DalvikVM` + `AndroidRuntimeBridge` instance.
-public final class APKRuntime {
+public final class APKRuntime: @unchecked Sendable {
     public let package: APKPackage
     public let vm: DalvikVM
     public let bridge: AndroidRuntimeBridge
@@ -64,6 +85,9 @@ public final class APKRuntime {
         self.bridge = AndroidRuntimeBridge()
         self.bridge.activityTitle = package.manifest.applicationLabel
         self.vm = DalvikVM(dexFiles: package.dexFiles, hostBridge: self.bridge)
+        self.bridge.onLayoutResRequested = { [weak self] _ in
+            self?.inflatePrimaryLayoutFallback()
+        }
     }
 
     /// Launches the APK's launcher `Activity` by instantiating it and invoking `<init>()` and `onCreate(Bundle)`.
@@ -91,6 +115,12 @@ public final class APKRuntime {
             descriptor: "(Landroid/os/Bundle;)V",
             arguments: [.object(activity), .null]
         )
+
+        // If onCreate completed without constructing a View hierarchy, try inflating a bundled XML layout.
+        if bridge.rootView == nil, let inflated = inflatePrimaryLayoutFallback() {
+            bridge.rootView = inflated
+            bridge.onStateChanged?()
+        }
     }
 
     /// Dispatches a SwiftUI button tap into the Dalvik `View.OnClickListener.onClick(View)` bytecode.
@@ -103,5 +133,77 @@ public final class APKRuntime {
             descriptor: "(Landroid/view/View;)V",
             arguments: [.object(listener), viewArg]
         )
+    }
+
+    // MARK: - Clean-room Binary XML Layout Inflater
+
+    private func inflatePrimaryLayoutFallback() -> AndroidViewNode? {
+        let candidates = package.layoutXMLPaths
+        guard !candidates.isEmpty else { return nil }
+
+        let preferred = candidates.first(where: { $0.hasSuffix("/activity_main.xml") })
+            ?? candidates.first(where: { $0.hasSuffix("/main.xml") })
+            ?? candidates.first(where: { $0.contains("activity_") })
+            ?? candidates[0]
+
+        guard let xmlData = try? package.archive.extract(preferred, verifyCRC: false),
+              let xmlRoot = try? AXMLParser.parseDocument(data: xmlData) else {
+            return nil
+        }
+        bridge.log(level: .info, tag: "LayoutInflater", message: "Inflated binary XML layout: \(preferred)")
+        return convertAXMLToViewNode(xmlRoot)
+    }
+
+    private func convertAXMLToViewNode(_ elem: AXMLNode) -> AndroidViewNode {
+        let shortName = elem.name.components(separatedBy: ".").last ?? elem.name
+        let kind: AndroidViewKind = switch shortName {
+        case "TextView", "AppCompatTextView", "MaterialTextView":
+            .textView
+        case "Button", "AppCompatButton", "MaterialButton", "ImageButton":
+            .button
+        case "EditText", "AppCompatEditText", "TextInputEditText":
+            .editText
+        case "ScrollView", "NestedScrollView":
+            .scrollView
+        case "LinearLayout", "FrameLayout", "RelativeLayout", "ConstraintLayout", "CoordinatorLayout", "CardView":
+            .linearLayout
+        default:
+            elem.children.isEmpty ? .view : .linearLayout
+        }
+
+        let dalvikObj = DalvikObject(className: "Landroid/view/View;")
+        let node = AndroidViewNode(kind: kind, ownerObject: dalvikObj)
+        dalvikObj.nativeAttachment = node
+
+        if let idAttr = elem.attributes.first(where: { $0.name == "id" }) {
+            node.viewId = Int32(bitPattern: idAttr.dataValue)
+        }
+        if let textAttr = elem.attributes.first(where: { $0.name == "text" }) {
+            node.text = resolveAttrText(textAttr)
+        }
+        if let hintAttr = elem.attributes.first(where: { $0.name == "hint" }) {
+            node.hint = resolveAttrText(hintAttr)
+        }
+        if let orientAttr = elem.attributes.first(where: { $0.name == "orientation" }) {
+            node.isHorizontal = (orientAttr.dataValue == 0 || orientAttr.displayValue == "horizontal")
+        }
+        if kind == .linearLayout {
+            node.paddingLeft = 16
+            node.paddingTop = 16
+            node.paddingRight = 16
+            node.paddingBottom = 16
+        }
+
+        for child in elem.children {
+            node.children.append(convertAXMLToViewNode(child))
+        }
+        return node
+    }
+
+    private func resolveAttrText(_ attr: AXMLAttribute) -> String {
+        if attr.valueType == 0x01, let resolved = package.resources?.resolveString(resourceId: attr.dataValue) {
+            return resolved
+        }
+        return attr.displayValue
     }
 }

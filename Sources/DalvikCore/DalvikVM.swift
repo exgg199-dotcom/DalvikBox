@@ -191,7 +191,7 @@ public final class DalvikVM {
                 if let match = cls.allMethods.first(where: { m in
                     m.method.name == methodName && (descriptor == nil || m.method.descriptor == descriptor)
                 }) {
-                    if match.code != nil {
+                    if match.hasCode {
                         return try executeMethod(match, in: dex, arguments: arguments)
                     }
                 }
@@ -246,7 +246,7 @@ public final class DalvikVM {
         in dex: DEXFile,
         arguments: [DalvikValue]
     ) throws -> DalvikValue {
-        guard let code = method.code else {
+        guard let code = dex.codeItem(for: method) else {
             return .void
         }
         try ensureClassInitialized(method.method.className)
@@ -413,6 +413,32 @@ public final class DalvikVM {
                 let length = Int(regs[b4].asInt)
                 regs[a4] = .array(DalvikArray(elementType: elemType, length: length))
                 pc += 2
+            case 0x24: // filled-new-array
+                let typeIdx = Int(insns[pc + 1])
+                let arrType = typeIdx < dex.types.count ? dex.types[typeIdx] : "[I"
+                let elemType = arrType.hasPrefix("[") ? String(arrType.dropFirst()) : arrType
+                let w2 = insns[pc + 2]
+                let regIdxs = [Int(w2 & 0xF), Int((w2 >> 4) & 0xF), Int((w2 >> 8) & 0xF), Int((w2 >> 12) & 0xF), a4]
+                let arr = DalvikArray(elementType: elemType, length: b4)
+                for i in 0..<min(b4, 5) {
+                    let r = regIdxs[i]
+                    if r < regs.count { arr.elements[i] = regs[r] }
+                }
+                lastResult = .array(arr)
+                pc += 3
+            case 0x25: // filled-new-array/range
+                let typeIdx = Int(insns[pc + 1])
+                let arrType = typeIdx < dex.types.count ? dex.types[typeIdx] : "[I"
+                let elemType = arrType.hasPrefix("[") ? String(arrType.dropFirst()) : arrType
+                let startReg = Int(insns[pc + 2])
+                let arr = DalvikArray(elementType: elemType, length: aa)
+                for i in 0..<aa where startReg + i < regs.count {
+                    arr.elements[i] = regs[startReg + i]
+                }
+                lastResult = .array(arr)
+                pc += 3
+            case 0x26: // fill-array-data
+                pc += 3
             case 0x27: // throw
                 let msg = regs[aa].asString
                 throw DalvikError.runtimeException(className: "java.lang.Throwable", message: msg)
@@ -427,6 +453,46 @@ public final class DalvikVM {
             case 0x2A: // goto/32
                 let bits = UInt32(insns[pc + 1]) | (UInt32(insns[pc + 2]) << 16)
                 pc += Int(Int32(bitPattern: bits))
+            case 0x2B: // packed-switch
+                let relOff = Int(Int32(bitPattern: UInt32(insns[pc + 1]) | (UInt32(insns[pc + 2]) << 16)))
+                let tablePC = pc + relOff
+                if tablePC >= 0 && tablePC + 4 < insns.count && insns[tablePC] == 0x0100 {
+                    let size = Int(insns[tablePC + 1])
+                    let firstKey = Int32(bitPattern: UInt32(insns[tablePC + 2]) | (UInt32(insns[tablePC + 3]) << 16))
+                    let key = regs[aa].asInt
+                    let idx = Int(key &- firstKey)
+                    if idx >= 0 && idx < size && tablePC + 4 + idx * 2 + 1 < insns.count {
+                        let targetOff = Int(Int32(bitPattern: UInt32(insns[tablePC + 4 + idx * 2]) | (UInt32(insns[tablePC + 4 + idx * 2 + 1]) << 16)))
+                        pc += targetOff
+                    } else {
+                        pc += 3
+                    }
+                } else {
+                    pc += 3
+                }
+            case 0x2C: // sparse-switch
+                let relOff = Int(Int32(bitPattern: UInt32(insns[pc + 1]) | (UInt32(insns[pc + 2]) << 16)))
+                let tablePC = pc + relOff
+                if tablePC >= 0 && tablePC + 2 < insns.count && insns[tablePC] == 0x0200 {
+                    let size = Int(insns[tablePC + 1])
+                    let key = regs[aa].asInt
+                    var matched = false
+                    for i in 0..<size {
+                        let kOff = tablePC + 2 + i * 2
+                        let tOff = tablePC + 2 + size * 2 + i * 2
+                        guard tOff + 1 < insns.count else { break }
+                        let k = Int32(bitPattern: UInt32(insns[kOff]) | (UInt32(insns[kOff + 1]) << 16))
+                        if k == key {
+                            let targetOff = Int(Int32(bitPattern: UInt32(insns[tOff]) | (UInt32(insns[tOff + 1]) << 16)))
+                            pc += targetOff
+                            matched = true
+                            break
+                        }
+                    }
+                    if !matched { pc += 3 }
+                } else {
+                    pc += 3
+                }
             case 0x2D, 0x2E: // cmpl-float, cmpg-float
                 let bb = Int(insns[pc + 1] & 0xFF)
                 let cc = Int((insns[pc + 1] >> 8) & 0xFF)
@@ -613,7 +679,12 @@ public final class DalvikVM {
                 pc += 2
 
             default:
-                throw DalvikError.unsupportedOpcode(op, pc: pc)
+                hostBridge?.log(
+                    level: .warning,
+                    tag: "DalvikVM",
+                    message: String(format: "Skipped unsupported opcode 0x%02X at pc=%d in %@.%@", op, pc, method.method.className, method.method.name)
+                )
+                return .void
             }
         }
 

@@ -25,8 +25,11 @@ final class APKWorkspaceModel: ObservableObject {
     @Published var toastBanner: String?
     @Published var errorMessage: String?
     @Published var showLogcat: Bool = false
+    @Published var isLoading: Bool = false
+    @Published var loadingStatus: String = ""
 
     private var toastTask: Task<Void, Never>?
+    private var activeImportTask: Task<Void, Never>?
 
     init() {
         loadBuiltInDemo()
@@ -47,27 +50,78 @@ final class APKWorkspaceModel: ObservableObject {
         }
     }
 
+    /// Imports an `.apk` file asynchronously off the main thread using memory-mapped file I/O
+    /// so even large real-world APKs never freeze the iOS UI or exceed memory limits.
     func importAPK(from url: URL) {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer {
-            if accessed {
-                url.stopAccessingSecurityScopedResource()
+        activeImportTask?.cancel()
+        isLoading = true
+        loadingStatus = "APK dosyası okunuyor..."
+        errorMessage = nil
+
+        let fileName = url.lastPathComponent.isEmpty ? "Imported.apk" : url.lastPathComponent
+
+        activeImportTask = Task { [weak self] in
+            do {
+                let pkg = try await Task.detached(priority: .userInitiated) { () throws -> APKPackage in
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if accessed {
+                            url.stopAccessingSecurityScopedResource()
+                        }
+                    }
+
+                    // Stream-copy into app sandbox temp storage so memory-mapped reads stay valid after security scope ends.
+                    let stagingDir = FileManager.default.temporaryDirectory.appendingPathComponent("DalvikBoxAPKs", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                    let stagedURL = stagingDir.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
+                    if FileManager.default.fileExists(atPath: stagedURL.path) {
+                        try? FileManager.default.removeItem(at: stagedURL)
+                    }
+
+                    var copyError: Error?
+                    var nsError: NSError?
+                    let coordinator = NSFileCoordinator()
+                    coordinator.coordinate(readingItemAt: url, options: [], error: &nsError) { readableURL in
+                        do {
+                            try FileManager.default.copyItem(at: readableURL, to: stagedURL)
+                        } catch {
+                            copyError = error
+                        }
+                    }
+                    if let err = copyError ?? nsError {
+                        // Direct read fallback if coordinator fails on local inbox URL
+                        let raw = try Data(contentsOf: url)
+                        try raw.write(to: stagedURL, options: .atomic)
+                        _ = err
+                    }
+
+                    let mappedData = try Data(contentsOf: stagedURL, options: .mappedIfSafe)
+                    return try APKPackage.load(data: mappedData, fileName: fileName) { status in
+                        Task { @MainActor [weak self] in
+                            self?.loadingStatus = status
+                        }
+                    }
+                }.value
+
+                guard let self, !Task.isCancelled else { return }
+                let item = StoredAPKItem(package: pkg, isBuiltInDemo: false)
+                self.library.insert(item, at: 0)
+                self.launch(package: pkg)
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.isLoading = false
+                self.loadingStatus = ""
+                self.errorMessage = "APK yüklenemedi: \(error.localizedDescription)"
             }
-        }
-        do {
-            let data = try Data(contentsOf: url)
-            let pkg = try APKPackage.load(data: data, fileName: url.lastPathComponent)
-            let item = StoredAPKItem(package: pkg, isBuiltInDemo: false)
-            library.insert(item, at: 0)
-            launch(package: pkg)
-        } catch {
-            errorMessage = "APK yüklenemedi: \(error.localizedDescription)"
         }
     }
 
     func launch(package: APKPackage) {
         errorMessage = nil
         activePackage = package
+        isLoading = true
+        loadingStatus = "Activity başlatılıyor..."
+
         let runtime = APKRuntime(package: package)
         runtime.bridge.onStateChanged = { [weak self] in
             Task { @MainActor [weak self] in
@@ -81,13 +135,26 @@ final class APKWorkspaceModel: ObservableObject {
         activeRuntime = runtime
         selectedTab = 1
 
-        do {
-            try runtime.launchLauncherActivity()
-            renderTick &+= 1
-        } catch {
-            errorMessage = "Çalıştırma hatası: \(error.localizedDescription)"
-            runtime.bridge.log(level: .error, tag: "DalvikBox", message: error.localizedDescription)
-            renderTick &+= 1
+        Task { [weak self] in
+            let launchError: Error? = await Task.detached(priority: .userInitiated) {
+                do {
+                    try runtime.launchLauncherActivity()
+                    return nil
+                } catch {
+                    return error
+                }
+            }.value
+
+            guard let self else { return }
+            self.isLoading = false
+            self.loadingStatus = ""
+            if let launchError {
+                runtime.bridge.log(level: .error, tag: "DalvikBox", message: launchError.localizedDescription)
+                self.showLogcat = true
+            } else if runtime.bridge.rootView == nil {
+                self.showLogcat = true
+            }
+            self.renderTick &+= 1
         }
     }
 

@@ -33,12 +33,37 @@ struct APKRunnerView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding()
                             } else {
-                                ContentUnavailableView(
-                                    "Arayüz Oluşturulmadı",
-                                    systemImage: "rectangle.dashed",
-                                    description: Text("Activity setContentView(View) çağrısı yapmadı veya desteklenmeyen bir XML layout kullandı. Detaylar için Logcat'i açın.")
-                                )
-                                .padding(.top, 48)
+                                VStack(spacing: 16) {
+                                    Image(systemName: "rectangle.dashed")
+                                        .font(.system(size: 44))
+                                        .foregroundStyle(.secondary)
+                                    Text("Görsel Arayüz Oluşturulamadı")
+                                        .font(.headline)
+                                    Text("Bu APK büyük olasılıkla yerel ARM/Linux (.so) motoru, Jetpack Compose veya henüz desteklenmeyen Android API'leri kullanıyor. Aşağıdan Logcat çıktılarını görebilir ya da APK içeriğini inceleyebilirsiniz.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal)
+
+                                    HStack(spacing: 12) {
+                                        Button {
+                                            workspace.showLogcat = true
+                                        } label: {
+                                            Label("Logcat'i Aç", systemImage: "terminal")
+                                        }
+                                        .buttonStyle(.bordered)
+
+                                        Button {
+                                            workspace.inspect(package: runtime.package)
+                                        } label: {
+                                            Label("APK'yı İncele", systemImage: "doc.text.magnifyingglass")
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 40)
+                                .padding(.horizontal)
                             }
                         }
                         .background(Color(uiColor: .systemGroupedBackground))

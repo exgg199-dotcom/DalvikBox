@@ -129,7 +129,7 @@ public enum AXMLParser {
 
             switch type {
             case resStringPoolType:
-                strings = try parseStringPool(data: data, chunkStart: chunkStart, headerSize: subHeaderSize, chunkSize: size)
+                strings = try parseStringPool(storage: reader.storage, chunkStart: chunkStart, headerSize: subHeaderSize, chunkSize: size)
 
             case resXMLResourceMapType, resXMLStartNamespaceType, resXMLEndNamespaceType:
                 break
@@ -276,7 +276,11 @@ public enum AXMLParser {
 
     /// Parses a `ResStringPool_header` chunk (shared by AXML and ARSC).
     public static func parseStringPool(data: Data, chunkStart: Int, headerSize: Int, chunkSize: Int) throws -> [String] {
-        var reader = BinaryReader(data: data, offset: chunkStart + 8)
+        try parseStringPool(storage: ByteStorage(data: data), chunkStart: chunkStart, headerSize: headerSize, chunkSize: chunkSize)
+    }
+
+    public static func parseStringPool(storage: ByteStorage, chunkStart: Int, headerSize: Int, chunkSize: Int) throws -> [String] {
+        var reader = BinaryReader(storage: storage, offset: chunkStart + 8)
         let stringCount = Int(try reader.readUInt32())
         _ = try reader.readUInt32() // styleCount
         let flags = try reader.readUInt32()
@@ -287,18 +291,19 @@ public enum AXMLParser {
         try reader.seek(to: chunkStart + headerSize)
 
         var offsets: [Int] = []
-        offsets.reserveCapacity(stringCount)
+        offsets.reserveCapacity(min(stringCount, 200_000))
         for _ in 0..<stringCount {
             offsets.append(Int(try reader.readUInt32()))
         }
 
         let poolBase = chunkStart + stringsStart
+        let poolEnd = min(storage.count, chunkStart + chunkSize)
         var result: [String] = []
-        result.reserveCapacity(stringCount)
+        result.reserveCapacity(offsets.count)
 
         for relOffset in offsets {
             let absOffset = poolBase + relOffset
-            guard absOffset >= poolBase && absOffset < chunkStart + chunkSize else {
+            guard absOffset >= poolBase && absOffset < poolEnd else {
                 result.append("")
                 continue
             }
@@ -306,11 +311,19 @@ public enum AXMLParser {
             if isUTF8 {
                 _ = try readUTF8Length(&reader) // UTF-16 char length
                 let byteLen = try readUTF8Length(&reader)
-                let raw = try reader.readBytes(byteLen)
-                result.append(String(decoding: raw, as: UTF8.self))
+                if absOffset + byteLen <= poolEnd {
+                    let raw = try reader.readBytes(byteLen)
+                    result.append(String(decoding: raw, as: UTF8.self))
+                } else {
+                    result.append("")
+                }
             } else {
                 let charLen = try readUTF16Length(&reader)
-                result.append(try reader.readUTF16LE(codeUnitCount: charLen))
+                if reader.offset + charLen * 2 <= poolEnd {
+                    result.append(try reader.readUTF16LE(codeUnitCount: charLen))
+                } else {
+                    result.append("")
+                }
             }
         }
 

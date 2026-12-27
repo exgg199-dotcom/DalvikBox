@@ -7,24 +7,45 @@ struct ContentView: View {
     @State private var isImportingAPK = false
 
     var body: some View {
-        TabView(selection: $workspace.selectedTab) {
-            LibraryView(workspace: workspace, isImportingAPK: $isImportingAPK)
-                .tabItem {
-                    Label("Uygulamalar", systemImage: "square.grid.2x2.fill")
-                }
-                .tag(0)
+        ZStack {
+            TabView(selection: $workspace.selectedTab) {
+                LibraryView(workspace: workspace, isImportingAPK: $isImportingAPK)
+                    .tabItem {
+                        Label("Uygulamalar", systemImage: "square.grid.2x2.fill")
+                    }
+                    .tag(0)
 
-            APKRunnerView(workspace: workspace)
-                .tabItem {
-                    Label("Çalıştır", systemImage: "play.rectangle.fill")
-                }
-                .tag(1)
+                APKRunnerView(workspace: workspace)
+                    .tabItem {
+                        Label("Çalıştır", systemImage: "play.rectangle.fill")
+                    }
+                    .tag(1)
 
-            APKInspectorView(workspace: workspace)
-                .tabItem {
-                    Label("İncele", systemImage: "doc.text.magnifyingglass")
+                APKInspectorView(workspace: workspace)
+                    .tabItem {
+                        Label("İncele", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .tag(2)
+            }
+
+            if workspace.isLoading {
+                ZStack {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                    VStack(spacing: 14) {
+                        ProgressView()
+                            .controlSize(.large)
+                        Text(workspace.loadingStatus.isEmpty ? "Yükleniyor..." : workspace.loadingStatus)
+                            .font(.subheadline.weight(.medium))
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(24)
+                    .frame(minWidth: 220)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    .shadow(radius: 12)
                 }
-                .tag(2)
+                .transition(.opacity)
+            }
         }
         .fileImporter(
             isPresented: $isImportingAPK,

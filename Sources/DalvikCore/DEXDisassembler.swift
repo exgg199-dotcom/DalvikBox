@@ -3,7 +3,7 @@ import Foundation
 /// Human-readable Dalvik bytecode disassembler for inspecting DEX methods inside the iOS app.
 public enum DEXDisassembler {
     public static func disassemble(method: DEXEncodedMethod, in dex: DEXFile) -> String {
-        guard let code = method.code else {
+        guard let code = dex.codeItem(for: method) else {
             return "; \(method.isNative ? "native" : "abstract") method (no Dalvik bytecode)"
         }
         var lines: [String] = []

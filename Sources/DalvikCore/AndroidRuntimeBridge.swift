@@ -101,6 +101,7 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
     public var isFinished: Bool = false
     public var unimplementedCalls: Set<String> = []
     public var onStateChanged: (() -> Void)?
+    public var onLayoutResRequested: ((Int32) -> AndroidViewNode?)?
 
     public init() {}
 
@@ -412,9 +413,12 @@ public final class AndroidRuntimeBridge: DalvikHostBridge {
                 self.rootView = node
                 onStateChanged?()
             } else if arguments.count > 1 {
-                // Resource layout ID fallback
                 let resId = arguments[1].asInt
                 log(level: .info, tag: "Activity", message: String(format: "setContentView(layoutResID=0x%08X)", UInt32(bitPattern: resId)))
+                if let inflated = onLayoutResRequested?(resId) {
+                    self.rootView = inflated
+                    onStateChanged?()
+                }
             }
             return .void
         case "setTitle":

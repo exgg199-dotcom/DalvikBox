@@ -38,7 +38,7 @@ public enum DeflateCodec {
         }
         #if canImport(Compression)
         if expectedSize > 0 {
-            let capacity = max(expectedSize, 64)
+            let capacity = max(expectedSize + 64, 256)
             var output = [UInt8](repeating: 0, count: capacity)
             let decodedCount: Int = compressed.withUnsafeBytes { srcPtr in
                 guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
@@ -51,7 +51,7 @@ public enum DeflateCodec {
                     COMPRESSION_ZLIB
                 )
             }
-            if decodedCount == expectedSize || (decodedCount > 0 && decodedCount < capacity) {
+            if decodedCount > 0 && decodedCount < capacity {
                 return Data(output.prefix(decodedCount))
             }
         }

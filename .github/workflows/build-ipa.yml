@@ -22,7 +22,16 @@ jobs:
         run: swift test --verbose
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            curl -fsSL -L https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.artifactbundle.zip -o /tmp/xcodegen.zip \
+              && unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen \
+              && XCG_BIN="$(find /tmp/xcodegen -type f -name xcodegen | head -n 1)" \
+              && chmod +x "$XCG_BIN" \
+              && sudo cp "$XCG_BIN" /usr/local/bin/xcodegen \
+              || brew install xcodegen
+          fi
+          xcodegen --version
 
       - name: Build DalvikBox.ipa
         run: |

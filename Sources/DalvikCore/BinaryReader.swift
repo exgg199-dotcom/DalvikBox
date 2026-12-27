@@ -48,27 +48,52 @@ public enum DalvikError: Error, LocalizedError, Sendable {
     }
 }
 
-/// Safe, bounds-checked little-endian binary reader over raw bytes.
-public struct BinaryReader: Sendable {
+/// Shared immutable byte buffer allowing zero-copy sub-readers across large DEX/AXML/ARSC buffers.
+public final class ByteStorage: @unchecked Sendable {
     public let bytes: [UInt8]
+    public var count: Int { bytes.count }
+
+    public init(data: Data) {
+        self.bytes = Array(data)
+    }
+
+    public init(bytes: [UInt8]) {
+        self.bytes = bytes
+    }
+}
+
+/// Safe, bounds-checked little-endian binary reader backed by shared `ByteStorage` (zero-copy sub-readers).
+public struct BinaryReader: Sendable {
+    public let storage: ByteStorage
     public var offset: Int
 
-    public var count: Int { bytes.count }
-    public var remaining: Int { max(0, bytes.count - offset) }
+    public var bytes: [UInt8] { storage.bytes }
+    public var count: Int { storage.count }
+    public var remaining: Int { max(0, storage.count - offset) }
+
+    public init(storage: ByteStorage, offset: Int = 0) {
+        self.storage = storage
+        self.offset = offset
+    }
 
     public init(data: Data, offset: Int = 0) {
-        self.bytes = Array(data)
+        self.storage = ByteStorage(data: data)
         self.offset = offset
     }
 
     public init(bytes: [UInt8], offset: Int = 0) {
-        self.bytes = bytes
+        self.storage = ByteStorage(bytes: bytes)
         self.offset = offset
     }
 
+    /// Creates a new cursor sharing the same underlying byte buffer in O(1) time (0 bytes copied).
+    public func subReader(at newOffset: Int) -> BinaryReader {
+        BinaryReader(storage: storage, offset: newOffset)
+    }
+
     public mutating func seek(to newOffset: Int) throws {
-        guard newOffset >= 0 && newOffset <= bytes.count else {
-            throw DalvikError.unexpectedEOF(offset: newOffset, needed: 0, total: bytes.count)
+        guard newOffset >= 0 && newOffset <= storage.count else {
+            throw DalvikError.unexpectedEOF(offset: newOffset, needed: 0, total: storage.count)
         }
         self.offset = newOffset
     }
@@ -77,15 +102,17 @@ public struct BinaryReader: Sendable {
         try seek(to: offset + count)
     }
 
+    @inline(__always)
     private func ensureAvailable(_ count: Int) throws {
-        guard count >= 0 && offset + count <= bytes.count else {
-            throw DalvikError.unexpectedEOF(offset: offset, needed: count, total: bytes.count)
+        guard count >= 0 && offset + count <= storage.count else {
+            throw DalvikError.unexpectedEOF(offset: offset, needed: count, total: storage.count)
         }
     }
 
+    @inline(__always)
     public mutating func readUInt8() throws -> UInt8 {
         try ensureAvailable(1)
-        let value = bytes[offset]
+        let value = storage.bytes[offset]
         offset += 1
         return value
     }
@@ -94,9 +121,11 @@ public struct BinaryReader: Sendable {
         Int8(bitPattern: try readUInt8())
     }
 
+    @inline(__always)
     public mutating func readUInt16() throws -> UInt16 {
         try ensureAvailable(2)
-        let v = UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+        let b = storage.bytes
+        let v = UInt16(b[offset]) | (UInt16(b[offset + 1]) << 8)
         offset += 2
         return v
     }
@@ -105,12 +134,14 @@ public struct BinaryReader: Sendable {
         Int16(bitPattern: try readUInt16())
     }
 
+    @inline(__always)
     public mutating func readUInt32() throws -> UInt32 {
         try ensureAvailable(4)
-        let v = UInt32(bytes[offset])
-            | (UInt32(bytes[offset + 1]) << 8)
-            | (UInt32(bytes[offset + 2]) << 16)
-            | (UInt32(bytes[offset + 3]) << 24)
+        let b = storage.bytes
+        let v = UInt32(b[offset])
+            | (UInt32(b[offset + 1]) << 8)
+            | (UInt32(b[offset + 2]) << 16)
+            | (UInt32(b[offset + 3]) << 24)
         offset += 4
         return v
     }
@@ -127,16 +158,20 @@ public struct BinaryReader: Sendable {
 
     public mutating func readBytes(_ count: Int) throws -> [UInt8] {
         try ensureAvailable(count)
-        let slice = Array(bytes[offset..<(offset + count)])
+        let slice = Array(storage.bytes[offset..<(offset + count)])
         offset += count
         return slice
     }
 
     public mutating func readData(_ count: Int) throws -> Data {
-        Data(try readBytes(count))
+        try ensureAvailable(count)
+        let slice = Data(storage.bytes[offset..<(offset + count)])
+        offset += count
+        return slice
     }
 
     /// Reads an unsigned LEB128 integer as defined by the DEX specification.
+    @inline(__always)
     public mutating func readULEB128() throws -> UInt32 {
         var result: UInt32 = 0
         var shift: UInt32 = 0
@@ -172,6 +207,26 @@ public struct BinaryReader: Sendable {
 
     /// Reads a null-terminated Modified UTF-8 string used inside DEX string data items.
     public mutating func readMUTF8String() throws -> String {
+        let b = storage.bytes
+        let limit = b.count
+        let start = offset
+        var isASCII = true
+        var cursor = start
+        while cursor < limit {
+            let byte = b[cursor]
+            if byte == 0 {
+                if isASCII {
+                    offset = cursor + 1
+                    return String(decoding: b[start..<cursor], as: UTF8.self)
+                }
+                break
+            }
+            if (byte & 0x80) != 0 {
+                isASCII = false
+            }
+            cursor += 1
+        }
+
         var utf16Units: [UInt16] = []
         while true {
             let a = try readUInt8()
@@ -181,23 +236,22 @@ public struct BinaryReader: Sendable {
             if (a & 0x80) == 0 {
                 utf16Units.append(UInt16(a))
             } else if (a & 0xE0) == 0xC0 {
-                let b = try readUInt8()
-                let codeUnit = (UInt16(a & 0x1F) << 6) | UInt16(b & 0x3F)
+                let b2 = try readUInt8()
+                let codeUnit = (UInt16(a & 0x1F) << 6) | UInt16(b2 & 0x3F)
                 utf16Units.append(codeUnit)
             } else if (a & 0xF0) == 0xE0 {
-                let b = try readUInt8()
+                let b2 = try readUInt8()
                 let c = try readUInt8()
                 let codeUnit = (UInt16(a & 0x0F) << 12)
-                    | (UInt16(b & 0x3F) << 6)
+                    | (UInt16(b2 & 0x3F) << 6)
                     | UInt16(c & 0x3F)
                 utf16Units.append(codeUnit)
             } else {
-                // Fallback for standard 4-byte UTF-8 sequence
-                let b = try readUInt8()
+                let b2 = try readUInt8()
                 let c = try readUInt8()
                 let d = try readUInt8()
                 let scalar = (UInt32(a & 0x07) << 18)
-                    | (UInt32(b & 0x3F) << 12)
+                    | (UInt32(b2 & 0x3F) << 12)
                     | (UInt32(c & 0x3F) << 6)
                     | UInt32(d & 0x3F)
                 if let unicode = UnicodeScalar(scalar) {
